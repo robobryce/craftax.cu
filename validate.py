@@ -224,7 +224,7 @@ print("\n" + "=" * 60, flush=True)
 print("TEST 7: Terminal Conditions", flush=True)
 print("=" * 60, flush=True)
 
-# Run many NOOPs until health drops to 0 (starvation)
+# Phase 1: single env starvation -> immediate post-reset intrinsics check.
 env = craftax_cuda.CraftaxEnv(1, seed=42)
 env.reset()
 total_done = False
@@ -236,11 +236,75 @@ for i in range(5000):
 torch.cuda.synchronize()
 test("Episode terminates eventually", total_done, f"terminated at step {i+1}")
 
-# After terminal, auto-reset should give fresh obs
 if total_done:
     intrinsics = obs[0].cpu().numpy()[1335:1339]
     test("Auto-reset: intrinsics back to 0.9", np.allclose(intrinsics, 0.9, atol=0.01),
          f"intrinsics after reset: {intrinsics}")
+
+# Phase 2: auto-reset must generate a fresh world per env, not replay the initial.
+# Original Craftax derives reset_seed = seed + step_count * 1e6 and uses
+# env_id = idx + num_envs on auto-reset, so the post-reset world differs from
+# the initial. A pool-based shortcut that snapshots the initial state and
+# memcpy's it back on done would replay it byte-for-byte. We capture each env's
+# obs the instant done=1 fires (the returned obs is already post-auto-reset),
+# so intrinsic decay / mob motion in continued NOOPs after reset don't muddy
+# the comparison. Under pool replay the captured obs equals the initial obs
+# bit-for-bit for every env; under fresh-world reset the vast majority differ.
+N = 64
+env = craftax_cuda.CraftaxEnv(N, seed=42)
+initial_obs = env.reset().clone()
+post_reset_obs = torch.zeros_like(initial_obs)
+captured = torch.zeros(N, dtype=torch.bool, device='cuda')
+for i in range(8000):
+    obs, rew, done = env.step(torch.zeros(N, dtype=torch.int32, device='cuda'))
+    new_capture = done.bool() & ~captured
+    post_reset_obs = torch.where(new_capture.unsqueeze(1), obs, post_reset_obs)
+    captured |= new_capture
+    if (i + 1) % 100 == 0 and captured.all().item():
+        break
+torch.cuda.synchronize()
+if captured.all().item():
+    init_np = initial_obs.cpu().numpy()
+    post_np = post_reset_obs.cpu().numpy()
+    matches = np.all(init_np == post_np, axis=1)
+    n_match = int(matches.sum())
+    test("Auto-reset produces fresh worlds (most envs differ from initial)",
+         n_match < N // 2,
+         f"{n_match}/{N} envs replayed initial-world obs (pool-replay would match all)")
+
+    # Auto-reset must zero the inventory obs slots (player just spawned with
+    # empty inventory). A "skip inv writes when unchanged" optimization that
+    # caches prev_inv in EnvState and gets restored to 0 by a pool-based reset
+    # would skip the write and leave stale inv values from the previous episode
+    # in obs[1323:1335]. Catches inv-skip + pool-reset interaction directly.
+    inv_obs = post_np[:, 1323:1335]
+    test("Auto-reset zeroes inventory obs slots (no stale inv from prior episode)",
+         np.all(inv_obs == 0),
+         f"max post-reset inv-obs value: {inv_obs.max():.4f} (expected 0; "
+         f"{int((inv_obs != 0).any(axis=1).sum())}/{N} envs leaked stale inv)")
+
+# Phase 3: incremental block-obs caches (prev_blk / obs_buf) must survive
+# multiple env.reset() calls on the same instance without leaving stale 1.0s.
+# Each cell's 17 block-type channels must sum to exactly 1 (one-hot). A cache
+# that zeroes prev_blk on reset() but forgets to clear obs_buf would leak the
+# previous episode's one-hot positions, producing rows that sum to 2.
+env = craftax_cuda.CraftaxEnv(4, seed=42)
+env.reset()
+# Step in different directions so blocks change in obs (player walks around).
+for a in [2, 2, 4, 4, 1, 1, 3, 3]:
+    env.step(torch.full((4,), a, dtype=torch.int32, device='cuda'))
+torch.cuda.synchronize()
+obs2 = env.reset().cpu().numpy()
+torch.cuda.synchronize()
+# obs[:, :1323] is 63 cells x 21 channels; first 17 channels of each cell
+# are the block one-hot. Reshape to (envs, 63, 21) and sum the block slice.
+cells = obs2[:, :1323].reshape(4, 63, 21)
+block_sums = cells[:, :, :17].sum(axis=2)  # (envs, 63)
+max_sum = float(block_sums.max())
+min_sum = float(block_sums.min())
+test("Multi-reset preserves block one-hot (no stale obs across reset())",
+     np.all(block_sums == 1.0),
+     f"block-channel sums after second reset: min={min_sum} max={max_sum} (expected 1.0)")
 
 # ============================================================
 # TEST 8: World Generation Statistics

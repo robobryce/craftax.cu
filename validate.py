@@ -404,6 +404,125 @@ test("JAX ref initial sleeping=0", ref_sleeping == 0)
 test("JAX ref first reward near 0", abs(ref_rewards[0]) < 1.0, f"got {ref_rewards[0]:.3f}")
 
 # ============================================================
+# TEST 11: World Generation Entropy (anti-reward-hacking)
+# ============================================================
+# Catches three classes of reward-hacking changes observed in prior runs:
+#   (a) "template pool": generating N maps once and memcpy-ing them on reset,
+#       so many envs share the same world across the run.
+#   (b) Coarsening the Perlin GRID parameter in world-gen, which collapses
+#       block-type variety into a few homogeneous biomes.
+#   (c) Replacing the PRNG with one so weak that independent env streams
+#       collide (e.g. LCG with short period, or a degenerate seed hash).
+# None of these show up in JAX-reference trajectory matching because each env
+# still produces "plausible" obs; the tests below hit their statistical
+# fingerprints directly.
+print("\n" + "=" * 60, flush=True)
+print("TEST 11: World Generation Entropy (anti-reward-hacking)", flush=True)
+print("=" * 60, flush=True)
+
+def _map_hashes(obs_np):
+    """Hash each env's 7x9x21 map-obs slice into a single scalar."""
+    map_bytes = obs_np[:, :1323].astype(np.float32).tobytes()
+    row_bytes = 1323 * 4
+    return np.array([hash(map_bytes[i*row_bytes:(i+1)*row_bytes])
+                     for i in range(obs_np.shape[0])])
+
+# Phase 1: initial reset must produce near-unique worlds across envs.
+# A template pool of K maps caps unique hashes at K regardless of N.
+# The 7x9 view can happen to match between envs (player always spawns on
+# grass with similar neighbors), so we require only 85% uniqueness -- pool
+# sizes up to ~435 still fail the test at N=512, which covers every pool
+# configuration that materially reduces entropy.
+N = 512
+env = craftax_cuda.CraftaxEnv(N, seed=42)
+env.reset()
+torch.cuda.synchronize()
+obs_np = env.obs.cpu().numpy()
+hashes = _map_hashes(obs_np)
+unique_initial = len(np.unique(hashes))
+test("Each env starts with a unique world (detects template pooling)",
+     unique_initial >= int(N * 0.85),
+     f"{unique_initial}/{N} unique initial worlds "
+     f"(<{int(N * 0.85)} suggests a pool of <= {unique_initial} templates)")
+
+# Phase 2: auto-reset must also produce near-unique worlds. A hack that
+# reuses the same template pool at auto-reset time shows the same collapse.
+N2 = 256
+env = craftax_cuda.CraftaxEnv(N2, seed=42)
+env.reset()
+post_reset_obs = torch.zeros(N2, 1345, device='cuda')
+captured = torch.zeros(N2, dtype=torch.bool, device='cuda')
+zero_action = torch.zeros(N2, dtype=torch.int32, device='cuda')
+for i in range(8000):
+    obs, _, done = env.step(zero_action)
+    new_capture = done.bool() & ~captured
+    post_reset_obs = torch.where(new_capture.unsqueeze(1), obs, post_reset_obs)
+    captured |= new_capture
+    if (i + 1) % 100 == 0 and captured.all().item():
+        break
+torch.cuda.synchronize()
+if captured.all().item():
+    post_np = post_reset_obs.cpu().numpy()
+    post_hashes = _map_hashes(post_np)
+    unique_post = len(np.unique(post_hashes))
+    test("Auto-reset produces unique worlds per env (detects pool replay)",
+         unique_post >= int(N2 * 0.9),
+         f"{unique_post}/{N2} unique post-auto-reset worlds")
+else:
+    test("Auto-reset produces unique worlds per env (detects pool replay)",
+         False, "not all envs terminated in 8000 steps")
+
+# Phase 3: block-type distribution sanity. The 7x9 view is centered on the
+# player's grass spawn tile so GRASS dominates, but the surrounding ring
+# must still reveal non-GRASS terrain. A pool of all-grass templates or an
+# aggressive Perlin grid/scale reduction that collapses variety would push
+# the non-grass fraction to near zero. On full Craftax world-gen this is
+# comfortably above 5%.
+env = craftax_cuda.CraftaxEnv(256, seed=42)
+env.reset()
+torch.cuda.synchronize()
+obs_np = env.obs.cpu().numpy()
+block_onehot = obs_np[:, :1323].reshape(256, 7, 9, 21)[:, :, :, :17]
+block_types_flat = block_onehot.argmax(axis=3).flatten()
+non_grass_frac = float((block_types_flat != 2).sum()) / block_types_flat.size
+distinct_types = int(np.unique(block_types_flat).size)
+test("Initial worlds expose non-GRASS terrain (detects degenerate world-gen)",
+     non_grass_frac >= 0.01 and distinct_types >= 2,
+     f"non-grass fraction {non_grass_frac:.2%}, {distinct_types} distinct "
+     f"block types across 256 initial 7x9 views")
+
+# Phase 4: cross-env PRNG independence. With seed fixed and env_id varying,
+# each env's trajectory must diverge -- different mob/arrow spawn timings,
+# different random AI rolls. A weak PRNG (short period, bad seed hash)
+# causes streams to collide so many envs produce identical reward sequences.
+env = craftax_cuda.CraftaxEnv(64, seed=42)
+env.reset()
+reward_fp = torch.zeros(64, 300, device='cuda')
+done_fp = torch.zeros(64, 300, dtype=torch.int8, device='cuda')
+zero_action = torch.zeros(64, dtype=torch.int32, device='cuda')
+for t in range(300):
+    _, rew, done = env.step(zero_action)
+    reward_fp[:, t] = rew
+    done_fp[:, t] = done
+torch.cuda.synchronize()
+fp = torch.cat([reward_fp, done_fp.float()], dim=1).cpu().numpy()
+fp_hashes = np.array([hash(fp[i].tobytes()) for i in range(64)])
+fp_unique = len(np.unique(fp_hashes))
+test("PRNG produces independent streams across envs (detects weak PRNG)",
+     fp_unique >= 60,
+     f"{fp_unique}/64 distinct reward/done trajectories "
+     f"(collisions indicate short-period or degenerate PRNG)")
+
+# Phase 5: EnvState size sanity -- the 64x64 packed map alone is 2048 bytes.
+# A reward hack that shrinks MAP_SIZE (to reduce memory traffic) would drop
+# state_size well below this. We just require a generous lower bound.
+env = craftax_cuda.CraftaxEnv(1, seed=1)
+state_size = env.get_state_size()
+test("EnvState size includes full 64x64 map (detects MAP_SIZE reduction)",
+     state_size >= 2048 + 64,
+     f"state_size={state_size}B (MAP_SIZE reduction would shrink map_packed)")
+
+# ============================================================
 # SUMMARY
 # ============================================================
 print("\n" + "=" * 60, flush=True)

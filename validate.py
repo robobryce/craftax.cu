@@ -522,6 +522,104 @@ test("EnvState size includes full 64x64 map (detects MAP_SIZE reduction)",
      state_size >= 2048 + 64,
      f"state_size={state_size}B (MAP_SIZE reduction would shrink map_packed)")
 
+# Phase 6: full-map block distribution + spatial autocorrelation. Catches
+# Perlin GRID coarsening which Phases 1-3 cannot detect at GRID=5: per-env
+# worlds remain unique and the 7x9 player view is dominated by the GRASS
+# spawn so its non-grass fraction barely moves, but the *full* 64x64 maps
+# show systematically larger biomes -- adjacent cells share their block
+# type more often.  Empirically GRID=10 produces ~0.765 same-as-neighbor;
+# GRID=5 produces ~0.82.  Threshold 0.79 cleanly separates them with
+# margin in both directions across multiple seeds.
+# Auxiliary breadth checks: BLK_GRASS must not dominate (>90%) and >=6
+# distinct block types must appear across the 64-env aggregate; these
+# catch degenerate worldgen hacks that don't trip Phases 1-3.
+N_MAP = 64
+env = craftax_cuda.CraftaxEnv(N_MAP, seed=42)
+env.reset()
+torch.cuda.synchronize()
+maps = env.get_maps().cpu().numpy().astype(np.int32)
+# Aggregate same-as-neighbor: average horizontal + vertical neighbor matches.
+same_h = (maps[:, :, :-1] == maps[:, :, 1:]).mean()
+same_v = (maps[:, :-1, :] == maps[:, 1:, :]).mean()
+same_neighbor = float((same_h + same_v) / 2.0)
+test("Worldgen has expected biome granularity (detects Perlin GRID coarsening)",
+     same_neighbor < 0.79,
+     f"mean same-as-neighbor fraction = {same_neighbor:.4f} "
+     f"(GRID=10 baseline ~0.765; GRID<=5 collapses biomes to ~0.82+)")
+
+# Block distribution sanity: GRASS must not dominate, and >=6 block types must
+# appear across the population. Catches "memcpy of uniform map" / degenerate
+# templates that somehow slip past Phases 1-2 (e.g., a small pool of all
+# distinct but each individually uniform maps).
+counts = np.bincount(maps.flatten(), minlength=17)
+fracs = counts / counts.sum()
+grass_frac = float(fracs[2])  # BLK_GRASS = 2
+distinct_blocks = int((counts > 0).sum())
+test("Full-map block distribution non-degenerate (detects uniform-map worldgen)",
+     grass_frac < 0.90 and distinct_blocks >= 6,
+     f"BLK_GRASS={grass_frac:.2%}, {distinct_blocks} distinct block types "
+     f"across {N_MAP} 64x64 maps")
+
+# Phase 7: per-env PRNG basic-quality checks. Pulls fresh uniform samples
+# from each env's rand_f without perturbing the live RNG, then runs
+# range / mean / variance / chi-square / lag-1 sanity. The bar this sets
+# is intentionally low: it catches PRNGs that are *grossly* broken
+# (constant output, very short period, unscaled u32->float math) but does
+# NOT distinguish high-quality streams (e.g., Philox vs. xorshift32 with
+# the IEEE-754 mantissa trick), since both pass standard chi-square /
+# lag-1 tests at this sample size. A future TestU01-style external
+# battery would close that gap; doing so inline here is out of scope.
+N_PRNG = 64
+M_SAMPLES = 4096
+env = craftax_cuda.CraftaxEnv(N_PRNG, seed=42)
+env.reset()
+torch.cuda.synchronize()
+samples = env.sample_prng(M_SAMPLES).cpu().numpy().astype(np.float64)
+
+# Range
+in_range = bool(np.all((samples >= 0.0) & (samples < 1.0)))
+test("PRNG output range in [0, 1) (detects unscaled or saturated PRNG)",
+     in_range,
+     f"min={samples.min():.6f}, max={samples.max():.6f}")
+
+# Per-env mean / variance: each env's stream should look uniform.
+per_env_mean = samples.mean(axis=1)
+per_env_std = samples.std(axis=1)
+mean_in = bool(np.all((per_env_mean > 0.45) & (per_env_mean < 0.55)))
+std_in = bool(np.all((per_env_std > 0.27) & (per_env_std < 0.31)))
+worst_env_mean = float(np.max(np.abs(per_env_mean - 0.5)))
+worst_env_std_dev = float(np.max(np.abs(per_env_std - 0.2887)))
+test("Per-env PRNG mean ~ 0.5 (detects constant or biased PRNG)",
+     mean_in,
+     f"worst |mean - 0.5| = {worst_env_mean:.4f} across {N_PRNG} envs")
+test("Per-env PRNG stddev ~ 0.289 (detects degenerate / clustered PRNG)",
+     std_in,
+     f"worst |stddev - 1/sqrt(12)| = {worst_env_std_dev:.4f} across {N_PRNG} envs")
+
+# Aggregate uniformity: chi-square in 16 bins, df=15. Critical at α=0.001
+# is ~37.70.  Philox / xorshift+IEEE / LCG+IEEE all sit in 5-25 at this N.
+# Threshold 50 leaves clear margin to flag truly broken PRNGs.
+flat = samples.flatten()
+N = flat.size
+bins = 16
+hist = np.histogram(flat, bins=bins, range=(0.0, 1.0))[0]
+expected = N / bins
+chi_uni = float(((hist - expected) ** 2 / expected).sum())
+test("PRNG passes 16-bin chi-square uniformity (detects gross bias)",
+     chi_uni < 50.0,
+     f"chi-square (df=15) = {chi_uni:.2f} (critical at alpha=0.001 ~37.7)")
+
+# Lag-1 serial correlation across the full concatenated stream. For
+# truly independent samples this is zero; std for finite N is 1/sqrt(N).
+# Cross-env boundaries contribute a few uninformative pairs out of N-1
+# but that noise is negligible.  A simple LCG without high-bit IEEE-754
+# masking would show much larger lag-1; well-implemented PRNGs sit at
+# |r| < 0.005.  Threshold 0.01 leaves headroom.
+lag1 = float(np.corrcoef(flat[:-1], flat[1:])[0, 1])
+test("PRNG lag-1 serial correlation small (detects simple LCG-style streams)",
+     abs(lag1) < 0.01,
+     f"lag-1 Pearson correlation = {lag1:+.5f} (threshold ±0.01)")
+
 # ============================================================
 # SUMMARY
 # ============================================================

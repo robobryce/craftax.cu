@@ -7,6 +7,8 @@ extern "C" __global__ void reset_kernel(EnvState* states, float* obs, int num_en
 extern "C" __global__ void step_kernel(EnvState* states, const int32_t* actions, float* obs, float* rewards, int8_t* dones, int num_envs, uint64_t reset_seed);
 extern "C" __global__ void step_only_kernel(EnvState* states, const int32_t* actions, float* rewards, int8_t* dones, int num_envs);
 extern "C" __global__ void autoreset_obs_kernel(EnvState* states, const int8_t* dones, float* obs, int num_envs, uint64_t reset_seed);
+extern "C" __global__ void get_maps_kernel(const EnvState* states, int8_t* out, int num_envs);
+extern "C" __global__ void sample_prng_kernel(const EnvState* states, float* out, int num_envs, int n_per_env);
 
 #include "craftax.cu"
 
@@ -90,6 +92,38 @@ public:
     int get_num_actions() { return NUM_ACTIONS; }
     int get_num_envs() { return num_envs; }
     int get_state_size() { return (int)sizeof(EnvState); }
+
+    // Returns the unpacked block grid for every env: (num_envs, MAP_SIZE, MAP_SIZE) int8.
+    // Used by validate.py Phase 6 (block-histogram chi-square).
+    torch::Tensor get_maps() {
+        auto opts_i8 = torch::TensorOptions().dtype(torch::kInt8).device(torch::kCUDA);
+        auto out = torch::zeros({num_envs, MAP_SIZE, MAP_SIZE}, opts_i8);
+        int block = 256;
+        int grid = (num_envs + block - 1) / block;
+        get_maps_kernel<<<grid, block>>>(
+            (const EnvState*)states.data_ptr(),
+            out.data_ptr<int8_t>(),
+            num_envs
+        );
+        return out;
+    }
+
+    // Pulls n_per_env uniform samples from each env's rand_f without
+    // perturbing the live RNG state. Used by validate.py Phase 7
+    // (PRNG uniformity + serial correlation).
+    torch::Tensor sample_prng(int n_per_env) {
+        TORCH_CHECK(n_per_env > 0, "n_per_env must be positive");
+        auto opts_f32 = torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA);
+        auto out = torch::zeros({num_envs, n_per_env}, opts_f32);
+        int block = 256;
+        int grid = (num_envs + block - 1) / block;
+        sample_prng_kernel<<<grid, block>>>(
+            (const EnvState*)states.data_ptr(),
+            out.data_ptr<float>(),
+            num_envs, n_per_env
+        );
+        return out;
+    }
 };
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -105,6 +139,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def("get_num_actions", &CraftaxEnv::get_num_actions)
         .def("get_num_envs", &CraftaxEnv::get_num_envs)
         .def("get_state_size", &CraftaxEnv::get_state_size)
+        .def("get_maps", &CraftaxEnv::get_maps)
+        .def("sample_prng", &CraftaxEnv::sample_prng)
         .def_readonly("obs", &CraftaxEnv::obs)
         .def_readonly("rewards", &CraftaxEnv::rewards)
         .def_readonly("dones", &CraftaxEnv::dones)

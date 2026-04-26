@@ -720,3 +720,31 @@ extern "C" __global__ void step_kernel(
     }
     build_observation(s, obs + idx * OBS_DIM);
 }
+
+// Validation-only kernels. Used by validate.py Phases 6 & 7 to inspect
+// the full block grid and the raw PRNG output without relying on
+// observation projections. Not on the benchmark hot path.
+
+extern "C" __global__ void get_maps_kernel(const EnvState* __restrict__ states,
+                                           int8_t* __restrict__ out,
+                                           int num_envs) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= num_envs) return;
+    const EnvState& s = states[idx];
+    int8_t* row = out + (size_t)idx * MAP_SIZE * MAP_SIZE;
+    for (int r = 0; r < MAP_SIZE; r++)
+        for (int c = 0; c < MAP_SIZE; c++)
+            row[r * MAP_SIZE + c] = map_get(s, r, c);
+}
+
+extern "C" __global__ void sample_prng_kernel(const EnvState* __restrict__ states,
+                                              float* __restrict__ out,
+                                              int num_envs,
+                                              int n_per_env) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= num_envs) return;
+    auto rng = states[idx].rng;  // local copy: do not perturb live state
+    float* row = out + (size_t)idx * n_per_env;
+    for (int i = 0; i < n_per_env; i++)
+        row[i] = rand_f(&rng);
+}

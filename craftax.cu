@@ -946,7 +946,7 @@ extern "C" __global__ void reset_kernel(
 }
 
 // Step kernel: game logic only, marks dones but does NOT auto-reset
-extern "C" __global__ __launch_bounds__(256, 4)
+extern "C" __global__ __launch_bounds__(64, 16)
 void step_only_kernel(
     EnvState* states, const int32_t* actions,
     float* rewards, int8_t* dones,

@@ -30,6 +30,40 @@ __device__ float perlin_2d(float x, float y, const float* angles, int grid_size)
     return (nx0 + v * (nx1 - nx0) + 1.0f) * 0.5f;
 }
 
+// Trig-free Perlin: gradient cos/sin precomputed once per layer in
+// shared mem so the per-cell hot path is pure FMA. Saves 4 trig ops
+// per cell evaluation (16 total per cell across 4 layers); over 4096
+// cells per env that's ~65k removed __cosf / __sinf instructions.
+__device__ __forceinline__ float perlin_2d_cs(
+    float x, float y,
+    const float* __restrict__ cos_a, const float* __restrict__ sin_a,
+    int grid_size
+) {
+    int x0 = (int)floorf(x), y0 = (int)floorf(y);
+    float fx = x - x0, fy = y - y0;
+    float u = perlin_interp(fx), v = perlin_interp(fy);
+
+    // grid_size=10 here; saved divs/mods constant-folded by callsite.
+    int x0w = x0 - (x0 / grid_size) * grid_size; if (x0w < 0) x0w += grid_size;
+    int y0w = y0 - (y0 / grid_size) * grid_size; if (y0w < 0) y0w += grid_size;
+    int x1w = (x0w + 1) % grid_size;
+    int y1w = (y0w + 1) % grid_size;
+
+    int i00 = x0w * grid_size + y0w;
+    int i10 = x1w * grid_size + y0w;
+    int i01 = x0w * grid_size + y1w;
+    int i11 = x1w * grid_size + y1w;
+
+    float n00 = cos_a[i00] * fx       + sin_a[i00] * fy;
+    float n10 = cos_a[i10] * (fx-1.f) + sin_a[i10] * fy;
+    float n01 = cos_a[i01] * fx       + sin_a[i01] * (fy-1.f);
+    float n11 = cos_a[i11] * (fx-1.f) + sin_a[i11] * (fy-1.f);
+
+    float nx0 = n00 + u * (n10 - n00);
+    float nx1 = n01 + u * (n11 - n01);
+    return (nx0 + v * (nx1 - nx0) + 1.0f) * 0.5f;
+}
+
 // ============================================================
 // World Generation (Reset)
 // ============================================================
@@ -575,6 +609,42 @@ __device__ __forceinline__ void build_observation_strided(
         }
     };
 
+    // Prefetch mob arrays into registers. Each thread re-reads the same
+    // s.* fields 63 times in the cell loop below; hoisting to registers
+    // avoids 63x mob-array re-fetches from local/shared/global memory.
+    int16_t z_r[MAX_ZOMBIES], z_c[MAX_ZOMBIES];
+    bool z_m[MAX_ZOMBIES];
+    #pragma unroll
+    for (int i = 0; i < MAX_ZOMBIES; i++) {
+        z_m[i] = s.zombie_mask[i];
+        z_r[i] = s.zombie_r[i];
+        z_c[i] = s.zombie_c[i];
+    }
+    int16_t cow_r[MAX_COWS], cow_c[MAX_COWS];
+    bool cow_m[MAX_COWS];
+    #pragma unroll
+    for (int i = 0; i < MAX_COWS; i++) {
+        cow_m[i] = s.cow_mask[i];
+        cow_r[i] = s.cow_r[i];
+        cow_c[i] = s.cow_c[i];
+    }
+    int16_t sk_r[MAX_SKELETONS], sk_c[MAX_SKELETONS];
+    bool sk_m[MAX_SKELETONS];
+    #pragma unroll
+    for (int i = 0; i < MAX_SKELETONS; i++) {
+        sk_m[i] = s.skel_mask[i];
+        sk_r[i] = s.skel_r[i];
+        sk_c[i] = s.skel_c[i];
+    }
+    int16_t ar_r[MAX_ARROWS], ar_c[MAX_ARROWS];
+    bool ar_m[MAX_ARROWS];
+    #pragma unroll
+    for (int i = 0; i < MAX_ARROWS; i++) {
+        ar_m[i] = s.arrow_mask[i];
+        ar_r[i] = s.arrow_r[i];
+        ar_c[i] = s.arrow_c[i];
+    }
+
     for (int dr = -3; dr <= 3; dr++) {
         for (int dc = -4; dc <= 4; dc++) {
             int r = pr + dr, c = pc + dc;
@@ -583,19 +653,23 @@ __device__ __forceinline__ void build_observation_strided(
             for (int b = 0; b < NUM_BLOCK_TYPES; b++)
                 W((blk == b) ? 1.0f : 0.0f);
 
-            float mob_z = 0, mob_c = 0, mob_s = 0, mob_a = 0;
+            float mob_z = 0, mob_c_v = 0, mob_s = 0, mob_a = 0;
             if (in_bounds(r, c)) {
+                #pragma unroll
                 for (int i = 0; i < MAX_ZOMBIES; i++)
-                    if (s.zombie_mask[i] && s.zombie_r[i] == r && s.zombie_c[i] == c) mob_z = 1.0f;
+                    if (z_m[i] && z_r[i] == r && z_c[i] == c) mob_z = 1.0f;
+                #pragma unroll
                 for (int i = 0; i < MAX_COWS; i++)
-                    if (s.cow_mask[i] && s.cow_r[i] == r && s.cow_c[i] == c) mob_c = 1.0f;
+                    if (cow_m[i] && cow_r[i] == r && cow_c[i] == c) mob_c_v = 1.0f;
+                #pragma unroll
                 for (int i = 0; i < MAX_SKELETONS; i++)
-                    if (s.skel_mask[i] && s.skel_r[i] == r && s.skel_c[i] == c) mob_s = 1.0f;
+                    if (sk_m[i] && sk_r[i] == r && sk_c[i] == c) mob_s = 1.0f;
+                #pragma unroll
                 for (int i = 0; i < MAX_ARROWS; i++)
-                    if (s.arrow_mask[i] && s.arrow_r[i] == r && s.arrow_c[i] == c) mob_a = 1.0f;
+                    if (ar_m[i] && ar_r[i] == r && ar_c[i] == c) mob_a = 1.0f;
             }
             W(mob_z);
-            W(mob_c);
+            W(mob_c_v);
             W(mob_s);
             W(mob_a);
         }
@@ -754,7 +828,11 @@ extern "C" __global__ void worldgen_done_kernel(
     int tid = threadIdx.x;
     int bsz = blockDim.x;
 
-    __shared__ float s_angles[4 * 100];
+    // Layer-major cos/sin pairs in shared memory: per env we precompute
+    // cos(angle) and sin(angle) once and reuse them across the 4096-cell
+    // Perlin sweep. Removes 4 trig ops per cell from the inner loop.
+    __shared__ float s_cos[4 * 100];
+    __shared__ float s_sin[4 * 100];
     __shared__ curandStatePhilox4_32_10_t s_rng;
 
     // Persistent grid-stride loop: each block iterates over its slice of
@@ -793,10 +871,14 @@ extern "C" __global__ void worldgen_done_kernel(
             for (int q = 0; q < 4; q++) {
                 float4 r = curand_uniform4(&lrng);
                 int o = base + q * 4;
-                if (o + 0 < 400) s_angles[o + 0] = r.x * two_pi;
-                if (o + 1 < 400) s_angles[o + 1] = r.y * two_pi;
-                if (o + 2 < 400) s_angles[o + 2] = r.z * two_pi;
-                if (o + 3 < 400) s_angles[o + 3] = r.w * two_pi;
+                float a0 = r.x * two_pi;
+                float a1 = r.y * two_pi;
+                float a2 = r.z * two_pi;
+                float a3 = r.w * two_pi;
+                if (o + 0 < 400) { s_cos[o + 0] = __cosf(a0); s_sin[o + 0] = __sinf(a0); }
+                if (o + 1 < 400) { s_cos[o + 1] = __cosf(a1); s_sin[o + 1] = __sinf(a1); }
+                if (o + 2 < 400) { s_cos[o + 2] = __cosf(a2); s_sin[o + 2] = __sinf(a2); }
+                if (o + 3 < 400) { s_cos[o + 3] = __cosf(a3); s_sin[o + 3] = __sinf(a3); }
             }
         }
         if (tid == 0) {
@@ -829,10 +911,10 @@ extern "C" __global__ void worldgen_done_kernel(
             float nr = (float)r / scale;
             float nc = (float)c / scale;
 
-            float water_noise = perlin_2d(nr, nc, &s_angles[0],   GRID);
-            float mountain_noise = perlin_2d(nr, nc, &s_angles[100], GRID);
-            float tree_noise = perlin_2d(nr, nc, &s_angles[200], GRID);
-            float path_noise = perlin_2d(nr, nc, &s_angles[300], GRID);
+            float water_noise    = perlin_2d_cs(nr, nc, &s_cos[  0], &s_sin[  0], GRID);
+            float mountain_noise = perlin_2d_cs(nr, nc, &s_cos[100], &s_sin[100], GRID);
+            float tree_noise     = perlin_2d_cs(nr, nc, &s_cos[200], &s_sin[200], GRID);
+            float path_noise     = perlin_2d_cs(nr, nc, &s_cos[300], &s_sin[300], GRID);
 
             float dist = sqrtf((float)((r-center)*(r-center) + (c-center)*(c-center)));
             float prox = 1.0f - min_f(dist / 20.0f, 1.0f);

@@ -1027,7 +1027,7 @@ extern "C" __global__ void worldgen_done_kernel(
     // sweep. Eliminates 8192 global atomicAnd/atomicOr operations per env
     // that dominated the kernel's long-scoreboard stalls.
     __shared__ uint8_t s_map[MAP_SIZE * MAP_SIZE];
-    __shared__ curandStatePhilox4_32_10_t s_rng;
+    __shared__ curandStateXORWOW_t s_rng;
 
     // Persistent grid-stride loop: each block iterates over its slice of
     // done envs (with launch grid >= num_done blocks beyond num_done iterate
@@ -1039,36 +1039,41 @@ extern "C" __global__ void worldgen_done_kernel(
         int env_seed_id = idx + num_envs;
 
         // Parallel angle generation: 32 lanes (one warp) cooperatively
-        // emit 400 angles via per-lane Philox subsequences. Each lane
-        // does one curand_init + skipahead_sequence + 4 curand_uniform4
-        // calls = 16 floats/lane. 32 lanes × 16 floats = 512 floats >
-        // 400 angles needed, so the last 112 floats are discarded.
-        // Replaces the serial tid-0 400-float draw loop that executed
-        // 400 sequential rand_f calls on lane 0 while 255 other threads
-        // sat at the barrier.
+        // emit 400 angles via per-lane XORWOW subsequences. Each lane
+        // does one curand_init + 16 curand_uniform calls = 16 floats/lane.
+        // 32 lanes × 16 floats = 512 floats > 400 angles needed, so the
+        // last 112 floats are discarded. Replaces the serial tid-0
+        // 400-float draw loop that executed 400 sequential rand_f calls
+        // on lane 0 while 255 other threads sat at the barrier.
         //
-        // Subsequence layout: lane k uses (subsequence = lane+1) so the
-        // streams are mutually disjoint (each Philox subsequence is 2^67
-        // counters; we draw at most 16 floats per lane per env). The
-        // live s_rng state used by the rare diamond-fixup loop gets
-        // initialized separately at offset 400 below.
+        // Subsequence layout: lane k uses (subsequence = lane+1) — XORWOW's
+        // skipahead_sequence advances the state by 2^67 elements, ample for
+        // the 16 floats/lane drawn here. The live s_rng state used by the
+        // rare diamond-fixup loop gets initialized separately at offset 400
+        // below.
         //
         // Layout: lane k owns angles[k*16 .. k*16+16). At index 16*32 =
         // 512, we exceed 400, so lanes 25..31 produce some unused floats.
+        // Note: XORWOW lacks curand_uniform4, so we draw 4 floats serially
+        // per quad — each curand_uniform on XORWOW is a single 32-bit XOR
+        // chain step (cheaper than Philox-10-round).
         if (tid < 32) {
-            curandStatePhilox4_32_10_t lrng;
+            curandStateXORWOW_t lrng;
             curand_init(reset_seed, env_seed_id, 0, &lrng);
             skipahead_sequence((unsigned long long)(tid + 1), &lrng);
             const float two_pi = 2.0f * 3.14159265f;
             int base = tid * 16;
             #pragma unroll
             for (int q = 0; q < 4; q++) {
-                float4 r = curand_uniform4(&lrng);
+                float r0 = curand_uniform(&lrng);
+                float r1 = curand_uniform(&lrng);
+                float r2 = curand_uniform(&lrng);
+                float r3 = curand_uniform(&lrng);
                 int o = base + q * 4;
-                float a0 = r.x * two_pi;
-                float a1 = r.y * two_pi;
-                float a2 = r.z * two_pi;
-                float a3 = r.w * two_pi;
+                float a0 = r0 * two_pi;
+                float a1 = r1 * two_pi;
+                float a2 = r2 * two_pi;
+                float a3 = r3 * two_pi;
                 if (o + 0 < 400) { s_cos[o + 0] = __cosf(a0); s_sin[o + 0] = __sinf(a0); }
                 if (o + 1 < 400) { s_cos[o + 1] = __cosf(a1); s_sin[o + 1] = __sinf(a1); }
                 if (o + 2 < 400) { s_cos[o + 2] = __cosf(a2); s_sin[o + 2] = __sinf(a2); }

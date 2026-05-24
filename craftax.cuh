@@ -150,8 +150,9 @@ struct __align__(16) EnvState {
     bool achievements[NUM_ACHIEVEMENTS];
     int32_t timestep;
 
-    // RNG
-    curandStatePhilox4_32_10_t rng;
+    // RNG (XORWOW: 48 bytes; smaller than Philox 64 bytes — 16-byte savings
+    // per env at NE=32768 = 512 KB less L1/L2 working set).
+    curandStateXORWOW_t rng;
 };
 
 // ============================================================
@@ -192,11 +193,11 @@ __device__ __forceinline__ int l1_dist(int r1, int c1, int r2, int c2) {
     return dr + dc;
 }
 
-__device__ __forceinline__ float rand_f(curandStatePhilox4_32_10_t* rng) {
+__device__ __forceinline__ float rand_f(curandStateXORWOW_t* rng) {
     return curand_uniform(rng);
 }
 
-__device__ __forceinline__ int rand_int(curandStatePhilox4_32_10_t* rng, int n) {
+__device__ __forceinline__ int rand_int(curandStateXORWOW_t* rng, int n) {
     return curand(rng) % n;
 }
 

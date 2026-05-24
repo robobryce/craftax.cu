@@ -163,10 +163,12 @@ public:
                 done_indices.data_ptr<int32_t>(),
                 num_done.data_ptr<int32_t>(),
                 (int64_t)num_envs);
-            // (3) Cooperative block-per-env worldgen. Grid = num_envs (worst
-            // case); blocks beyond *num_done early-exit on the first
-            // compare. Block 256 cooperates over the 64x64 Perlin sweep
-            // (16 cells/thread). Shmem: 4*100 angles + 1 Philox state ~1.7KB.
+            // (3) Cooperative block-per-env worldgen. Grid sized to
+            // num_envs as worst case; the kernel's grid-stride loop
+            // wraps the outer over done envs, so blocks beyond
+            // num_done iterate zero times. Block 256 cooperates over
+            // the 64x64 Perlin sweep (16 cells/thread).
+            // Shmem: 4*100 angles + 1 Philox state ~1.7KB.
             worldgen_done_kernel<<<num_envs, 256>>>(
                 (EnvState*)states.data_ptr(),
                 done_indices.data_ptr<int32_t>(),

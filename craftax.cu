@@ -751,134 +751,141 @@ extern "C" __global__ void worldgen_done_kernel(
     int num_envs, uint64_t reset_seed
 ) {
     int n = *num_done;
-    if (blockIdx.x >= n) return;
-
-    int idx = done_indices[blockIdx.x];
-    EnvState& s = states[idx];
-    int env_seed_id = idx + num_envs;
     int tid = threadIdx.x;
     int bsz = blockDim.x;
 
     __shared__ float s_angles[4 * 100];
     __shared__ curandStatePhilox4_32_10_t s_rng;
 
-    if (tid == 0) {
-        curand_init(reset_seed, env_seed_id, 0, &s_rng);
-        for (int i = 0; i < 400; i++)
-            s_angles[i] = rand_f(&s_rng) * 2.0f * 3.14159265f;
-    }
-    __syncthreads();
+    // Persistent grid-stride loop: each block iterates over its slice of
+    // done envs (with launch grid >= num_done blocks beyond num_done iterate
+    // zero times). With grid = num_envs the block budget covers the worst
+    // case while still fitting the H100's hardware block-scheduler.
+    for (int env_slot = blockIdx.x; env_slot < n; env_slot += gridDim.x) {
+        int idx = done_indices[env_slot];
+        EnvState& s = states[idx];
+        int env_seed_id = idx + num_envs;
 
-    // (1) Cooperatively zero the packed map to all-GRASS.
-    int n_packed = MAP_SIZE * MAP_PACKED_ROW; // 2048
-    for (int i = tid; i < n_packed; i += bsz)
-        s.map_packed[i] = (uint8_t)((BLK_GRASS) | (BLK_GRASS << 4));
-    __syncthreads();
-
-    // (2) Cooperatively run the Perlin loop. Each thread takes a stride
-    // of cells. Per-cell ore/tree rolls use a deterministic Wang-hash on
-    // (env_seed_id ^ reset_seed_lo, cell_index) — uniformity is what the
-    // anti-reward-hacking checks need; sequential Philox order is not.
-    constexpr int GRID = 10;
-    float scale = (float)MAP_SIZE / (float)(GRID - 1);
-    int center = MAP_SIZE / 2;
-    int total_cells = MAP_SIZE * MAP_SIZE; // 4096
-    uint32_t cell_base = (uint32_t)env_seed_id ^ (uint32_t)(reset_seed & 0xFFFFFFFFu);
-
-    for (int i = tid; i < total_cells; i += bsz) {
-        int r = i / MAP_SIZE;
-        int c = i - r * MAP_SIZE;
-        float nr = (float)r / scale;
-        float nc = (float)c / scale;
-
-        float water_noise = perlin_2d(nr, nc, &s_angles[0],   GRID);
-        float mountain_noise = perlin_2d(nr, nc, &s_angles[100], GRID);
-        float tree_noise = perlin_2d(nr, nc, &s_angles[200], GRID);
-        float path_noise = perlin_2d(nr, nc, &s_angles[300], GRID);
-
-        float dist = sqrtf((float)((r-center)*(r-center) + (c-center)*(c-center)));
-        float prox = 1.0f - min_f(dist / 20.0f, 1.0f);
-        float water_val = water_noise - prox * 0.3f;
-        float mountain_val = mountain_noise - prox * 0.3f;
-
-        int8_t blk = BLK_GRASS;
-        if (water_val > 0.7f) {
-            blk = BLK_WATER;
-        } else if (water_val > 0.6f && water_val <= 0.75f) {
-            blk = BLK_SAND;
-        } else if (mountain_val > 0.7f) {
-            blk = BLK_STONE;
-            if (path_noise > 0.8f) blk = BLK_PATH;
-            if (mountain_val > 0.85f && water_noise > 0.4f) blk = BLK_PATH;
-            if (mountain_val > 0.85f && tree_noise > 0.7f) blk = BLK_LAVA;
+        if (tid == 0) {
+            curand_init(reset_seed, env_seed_id, 0, &s_rng);
+            #pragma unroll 1
+            for (int i = 0; i < 400; i++)
+                s_angles[i] = rand_f(&s_rng) * 2.0f * 3.14159265f;
         }
-        if (blk == BLK_STONE) {
-            float ore_roll = wang_uniform(cell_base * 2654435761u + (uint32_t)i);
-            if (ore_roll < 0.005f && mountain_val > 0.8f)
-                blk = BLK_DIAMOND;
-            else if (ore_roll < 0.035f)
-                blk = BLK_IRON;
-            else if (ore_roll < 0.075f)
-                blk = BLK_COAL;
+        __syncthreads();
+
+        // (1) Cooperatively zero the packed map to all-GRASS.
+        int n_packed = MAP_SIZE * MAP_PACKED_ROW; // 2048
+        for (int i = tid; i < n_packed; i += bsz)
+            s.map_packed[i] = (uint8_t)((BLK_GRASS) | (BLK_GRASS << 4));
+        __syncthreads();
+
+        // (2) Cooperatively run the Perlin loop. Each thread takes a stride
+        // of cells. Per-cell ore/tree rolls use a deterministic Wang-hash on
+        // (env_seed_id ^ reset_seed_lo, cell_index) — uniformity is what the
+        // anti-reward-hacking checks need; sequential Philox order is not.
+        constexpr int GRID = 10;
+        float scale = (float)MAP_SIZE / (float)(GRID - 1);
+        int center = MAP_SIZE / 2;
+        int total_cells = MAP_SIZE * MAP_SIZE; // 4096
+        uint32_t cell_base = (uint32_t)env_seed_id ^ (uint32_t)(reset_seed & 0xFFFFFFFFu);
+
+        for (int i = tid; i < total_cells; i += bsz) {
+            int r = i / MAP_SIZE;
+            int c = i - r * MAP_SIZE;
+            float nr = (float)r / scale;
+            float nc = (float)c / scale;
+
+            float water_noise = perlin_2d(nr, nc, &s_angles[0],   GRID);
+            float mountain_noise = perlin_2d(nr, nc, &s_angles[100], GRID);
+            float tree_noise = perlin_2d(nr, nc, &s_angles[200], GRID);
+            float path_noise = perlin_2d(nr, nc, &s_angles[300], GRID);
+
+            float dist = sqrtf((float)((r-center)*(r-center) + (c-center)*(c-center)));
+            float prox = 1.0f - min_f(dist / 20.0f, 1.0f);
+            float water_val = water_noise - prox * 0.3f;
+            float mountain_val = mountain_noise - prox * 0.3f;
+
+            int8_t blk = BLK_GRASS;
+            if (water_val > 0.7f) {
+                blk = BLK_WATER;
+            } else if (water_val > 0.6f && water_val <= 0.75f) {
+                blk = BLK_SAND;
+            } else if (mountain_val > 0.7f) {
+                blk = BLK_STONE;
+                if (path_noise > 0.8f) blk = BLK_PATH;
+                if (mountain_val > 0.85f && water_noise > 0.4f) blk = BLK_PATH;
+                if (mountain_val > 0.85f && tree_noise > 0.7f) blk = BLK_LAVA;
+            }
+            if (blk == BLK_STONE) {
+                float ore_roll = wang_uniform(cell_base * 2654435761u + (uint32_t)i);
+                if (ore_roll < 0.005f && mountain_val > 0.8f)
+                    blk = BLK_DIAMOND;
+                else if (ore_roll < 0.035f)
+                    blk = BLK_IRON;
+                else if (ore_roll < 0.075f)
+                    blk = BLK_COAL;
+            }
+            if (blk == BLK_GRASS && tree_noise > 0.5f) {
+                float tree_roll = wang_uniform(cell_base * 2246822519u + (uint32_t)i + 4096u);
+                if (tree_roll > 0.8f) blk = BLK_TREE;
+            }
+
+            // Each cell sets its own nibble; two threads can race on the same
+            // byte (adjacent c-values within the same row). Use 32-bit atomics
+            // on the word containing this byte to avoid data-race UB.
+            int byte_idx = r * MAP_PACKED_ROW + (c >> 1);
+            int shift = (c & 1) ? 4 : 0;
+            uint32_t* word_ptr = (uint32_t*)(&s.map_packed[byte_idx & ~3u]);
+            int word_shift = ((byte_idx & 3u) * 8) + shift;
+            uint32_t mask = 0xFu << word_shift;
+            uint32_t val_bits = ((uint32_t)blk & 0xFu) << word_shift;
+            atomicAnd(word_ptr, ~mask);
+            atomicOr(word_ptr, val_bits);
         }
-        if (blk == BLK_GRASS && tree_noise > 0.5f) {
-            float tree_roll = wang_uniform(cell_base * 2246822519u + (uint32_t)i + 4096u);
-            if (tree_roll > 0.8f) blk = BLK_TREE;
-        }
+        __syncthreads();
 
-        // Each cell sets its own nibble; two threads can race on the same
-        // byte (adjacent c-values within the same row). Use 32-bit atomics
-        // on the word containing this byte to avoid data-race UB.
-        int byte_idx = r * MAP_PACKED_ROW + (c >> 1);
-        int shift = (c & 1) ? 4 : 0;
-        uint32_t* word_ptr = (uint32_t*)(&s.map_packed[byte_idx & ~3u]);
-        int word_shift = ((byte_idx & 3u) * 8) + shift;
-        uint32_t mask = 0xFu << word_shift;
-        uint32_t val_bits = ((uint32_t)blk & 0xFu) << word_shift;
-        atomicAnd(word_ptr, ~mask);
-        atomicOr(word_ptr, val_bits);
-    }
-    __syncthreads();
+        // (3) Thread 0 finishes the worldgen (player init, mob clears, diamond
+        // fixup using the still-warm Philox state, etc).
+        if (tid == 0) {
+            // Player spawn cell forced to GRASS
+            map_set(s, center, center, BLK_GRASS);
 
-    // (3) Thread 0 finishes the worldgen (player init, mob clears, diamond
-    // fixup using the still-warm Philox state, etc).
-    if (tid == 0) {
-        // Player spawn cell forced to GRASS
-        map_set(s, center, center, BLK_GRASS);
-
-        // Diamond fixup (rare)
-        bool has_diamond = false;
-        for (int r = 0; r < MAP_SIZE && !has_diamond; r++)
-            for (int c = 0; c < MAP_SIZE && !has_diamond; c++)
-                if (map_get(s, r, c) == BLK_DIAMOND) has_diamond = true;
-        if (!has_diamond) {
-            for (int attempts = 0; attempts < 1000; attempts++) {
-                int r = rand_int(&s_rng, MAP_SIZE);
-                int c = rand_int(&s_rng, MAP_SIZE);
-                if (map_get(s, r, c) == BLK_STONE) {
-                    map_set(s, r, c, BLK_DIAMOND);
-                    break;
+            // Diamond fixup (rare)
+            bool has_diamond = false;
+            for (int r = 0; r < MAP_SIZE && !has_diamond; r++)
+                for (int c = 0; c < MAP_SIZE && !has_diamond; c++)
+                    if (map_get(s, r, c) == BLK_DIAMOND) has_diamond = true;
+            if (!has_diamond) {
+                for (int attempts = 0; attempts < 1000; attempts++) {
+                    int r = rand_int(&s_rng, MAP_SIZE);
+                    int c = rand_int(&s_rng, MAP_SIZE);
+                    if (map_get(s, r, c) == BLK_STONE) {
+                        map_set(s, r, c, BLK_DIAMOND);
+                        break;
+                    }
                 }
             }
+
+            // Persist the env's RNG state for subsequent step calls.
+            s.rng = s_rng;
+
+            s.player_r = center; s.player_c = center;
+            s.player_dir = 4;
+            s.health = 9; s.food = 9; s.drink = 9; s.energy = 9;
+            s.is_sleeping = false;
+            s.recover = 0; s.hunger = 0; s.thirst = 0; s.fatigue = 0;
+            for (int i = 0; i < NUM_INVENTORY; i++) s.inv[i] = 0;
+            for (int i = 0; i < MAX_ZOMBIES; i++)   { s.zombie_mask[i] = false; s.zombie_hp[i] = 0; s.zombie_cd[i] = 0; }
+            for (int i = 0; i < MAX_COWS; i++)      { s.cow_mask[i] = false; s.cow_hp[i] = 0; }
+            for (int i = 0; i < MAX_SKELETONS; i++) { s.skel_mask[i] = false; s.skel_hp[i] = 0; s.skel_cd[i] = 0; }
+            for (int i = 0; i < MAX_ARROWS; i++)    s.arrow_mask[i] = false;
+            for (int i = 0; i < MAX_PLANTS; i++)    { s.plant_mask[i] = false; s.plant_age[i] = 0; }
+            for (int i = 0; i < NUM_ACHIEVEMENTS; i++) s.achievements[i] = false;
+            s.timestep = 0;
+            s.light_level = 1.0f;
         }
-
-        // Persist the env's RNG state for subsequent step calls.
-        s.rng = s_rng;
-
-        s.player_r = center; s.player_c = center;
-        s.player_dir = 4;
-        s.health = 9; s.food = 9; s.drink = 9; s.energy = 9;
-        s.is_sleeping = false;
-        s.recover = 0; s.hunger = 0; s.thirst = 0; s.fatigue = 0;
-        for (int i = 0; i < NUM_INVENTORY; i++) s.inv[i] = 0;
-        for (int i = 0; i < MAX_ZOMBIES; i++)   { s.zombie_mask[i] = false; s.zombie_hp[i] = 0; s.zombie_cd[i] = 0; }
-        for (int i = 0; i < MAX_COWS; i++)      { s.cow_mask[i] = false; s.cow_hp[i] = 0; }
-        for (int i = 0; i < MAX_SKELETONS; i++) { s.skel_mask[i] = false; s.skel_hp[i] = 0; s.skel_cd[i] = 0; }
-        for (int i = 0; i < MAX_ARROWS; i++)    s.arrow_mask[i] = false;
-        for (int i = 0; i < MAX_PLANTS; i++)    { s.plant_mask[i] = false; s.plant_age[i] = 0; }
-        for (int i = 0; i < NUM_ACHIEVEMENTS; i++) s.achievements[i] = false;
-        s.timestep = 0;
-        s.light_level = 1.0f;
+        __syncthreads();
     }
 }
 

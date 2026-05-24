@@ -1,7 +1,9 @@
 // PyTorch C++ extension wrapper for Craftax CUDA kernels
 #include <torch/extension.h>
+#include <c10/cuda/CUDAStream.h>
 #include <cub/cub.cuh>
 #include <thrust/iterator/counting_iterator.h>
+#include <vector>
 #include "craftax.cuh"
 
 // Forward declare kernels
@@ -29,6 +31,24 @@ static_assert(sizeof(EnvState) < 16384, "EnvState too large");
 #define CRAFTAX_OBS_RETURN_VIEW 1
 #endif
 
+// Compile-time switch: when 1, capture the step()'s 3-kernel + cub launch
+// sequence as a CUDA graph and replay it via cudaGraphLaunch. Saves
+// ~5us per launched kernel of host-side launch overhead — at NE=4096
+// where the step body costs ~170us this is a meaningful fraction. The
+// graph is instantiated lazily on the first step() call.
+#ifndef CRAFTAX_STEP_USE_GRAPH
+#define CRAFTAX_STEP_USE_GRAPH 1
+#endif
+
+// Helper: throw on cudaError_t errors with a contextual message.
+#define CRAFTAX_CHECK_CUDA(call, what)                                      \
+    do {                                                                    \
+        cudaError_t _err = (call);                                          \
+        TORCH_CHECK(_err == cudaSuccess, what ": ",                         \
+                    cudaGetErrorName(_err), " (", (int)_err, "): ",         \
+                    cudaGetErrorString(_err));                              \
+    } while (0)
+
 class CraftaxEnv {
 public:
     torch::Tensor states;
@@ -53,6 +73,70 @@ public:
     uint64_t step_count;
     bool use_split_kernels;
 
+    // ---------- CUDA-graph capture of the step() body ----------
+    //
+    // bench.py drives ~4000 env.step() calls per benchmark in a tight
+    // Python loop. Each call dispatches 4 device operations
+    //   step_only_kernel -> cub::DeviceSelect::Flagged
+    //                    -> worldgen_done_kernel -> obs_only_kernel
+    // plus a memcpy for the user's `actions` tensor. Host-side launch
+    // overhead per kernel is ~5us — at NE=4096 the step body is ~170us
+    // so launch overhead is a measurable fraction. Replacing per-step
+    // launches with a single cudaGraphLaunch collapses the per-step
+    // host work into one driver round-trip.
+    //
+    // Capture invariants:
+    //   - All persistent buffers (states, rewards, dones, done_indices,
+    //     num_done, cub_temp, obs_t, actions_stable) are torch tensors
+    //     owned by this object — their data_ptr is stable for the env's
+    //     lifetime, so we can bake them into kernel-node params at
+    //     capture and reuse for every replay.
+    //   - The user's `actions` tensor is *not* under our control: PPO
+    //     mode reallocates it every step, and validate.py creates a new
+    //     tensor for every step. We side-step that by copying user
+    //     actions into our own `actions_stable` buffer with a
+    //     cudaMemcpyAsync that runs on the per-env capture stream
+    //     *outside* the captured graph (between user-stream sync and
+    //     graph launch). The captured kernel reads from `actions_stable`,
+    //     whose pointer is fixed for the env's lifetime.
+    //   - `reset_seed = seed + step_count * 1e6` changes every step. It
+    //     is baked into the worldgen_done_kernel node params at capture
+    //     time; we patch it before each launch via
+    //     cudaGraphExecKernelNodeSetParams on `worldgen_node_`.
+    //
+    // We use a *dedicated* CUDA stream for capture/replay: PyTorch's
+    // current CUDA stream is the legacy default stream (handle = 0x0)
+    // by default, which CUDA refuses to capture (cudaErrorIllegalState).
+    // The capture stream is rendezvoused with the user's stream via
+    // events at the start (wait for user actions to be live) and end
+    // (signal that obs/rewards/dones writes are complete).
+    bool graph_initialized_ = false;
+    cudaGraph_t graph_ = nullptr;
+    cudaGraphExec_t graph_exec_ = nullptr;
+    cudaStream_t graph_stream_ = nullptr;
+    cudaEvent_t  user_to_graph_ = nullptr;  // user stream -> graph stream
+    cudaEvent_t  graph_to_user_ = nullptr;  // graph stream -> user stream
+    // Handle of the worldgen_done_kernel node inside the captured
+    // graph; remembered at capture time so we can update reset_seed
+    // via cudaGraphExecKernelNodeSetParams without re-walking the
+    // graph every step.
+    cudaGraphNode_t worldgen_node_ = nullptr;
+    // Persistent storage backing the kernelParams pointer-array stored
+    // inside cudaKernelNodeParams. We only mutate the reset_seed slot;
+    // the pointer-arg slots are stable for the env's lifetime.
+    EnvState*       wg_arg_states_     = nullptr;
+    const int32_t*  wg_arg_done_idx_   = nullptr;
+    const int32_t*  wg_arg_num_done_   = nullptr;
+    int             wg_arg_num_envs_   = 0;
+    uint64_t        wg_arg_reset_seed_ = 0;
+    void* wg_kernel_args_[5] = {nullptr};
+    cudaKernelNodeParams wg_kparams_{};
+    // Stable internal actions buffer. User's actions are copied here
+    // with a per-step cudaMemcpyAsync (outside the captured graph) so
+    // the kernel's source pointer is the env's lifetime-stable
+    // actions_stable.data_ptr().
+    torch::Tensor actions_stable;
+
     CraftaxEnv(int num_envs_, uint64_t seed_)
         : num_envs(num_envs_), seed(seed_), step_count(0), use_split_kernels(true) {
 
@@ -74,6 +158,7 @@ public:
         dones = torch::zeros({num_envs}, opts_i8);
         done_indices = torch::zeros({num_envs}, opts_i32);
         num_done = torch::zeros({1}, opts_i32);
+        actions_stable = torch::zeros({num_envs}, opts_i32);
 
         // Pre-query CUB temp storage once. Size depends only on num_items,
         // so it is stable for the env's lifetime.
@@ -87,16 +172,41 @@ public:
             (int32_t*)nullptr,
             (int64_t)num_envs);
         cub_temp = torch::zeros({(int64_t)cub_temp_bytes}, opts_byte);
+
+#if CRAFTAX_STEP_USE_GRAPH
+        // Dedicated stream for capture/replay (legacy default stream
+        // can't be captured). Non-blocking so it doesn't gate on the
+        // legacy stream — we explicitly cross-sync via events.
+        CRAFTAX_CHECK_CUDA(
+            cudaStreamCreateWithFlags(&graph_stream_, cudaStreamNonBlocking),
+            "cudaStreamCreateWithFlags(graph_stream_) failed");
+        CRAFTAX_CHECK_CUDA(
+            cudaEventCreateWithFlags(&user_to_graph_, cudaEventDisableTiming),
+            "cudaEventCreateWithFlags(user_to_graph_) failed");
+        CRAFTAX_CHECK_CUDA(
+            cudaEventCreateWithFlags(&graph_to_user_, cudaEventDisableTiming),
+            "cudaEventCreateWithFlags(graph_to_user_) failed");
+#endif
     }
 
-    void maybe_launch_transpose() {
+    ~CraftaxEnv() {
+#if CRAFTAX_STEP_USE_GRAPH
+        if (graph_exec_) cudaGraphExecDestroy(graph_exec_);
+        if (graph_)      cudaGraphDestroy(graph_);
+        if (graph_to_user_) cudaEventDestroy(graph_to_user_);
+        if (user_to_graph_) cudaEventDestroy(user_to_graph_);
+        if (graph_stream_)  cudaStreamDestroy(graph_stream_);
+#endif
+    }
+
+    void maybe_launch_transpose(cudaStream_t stream) {
 #if !CRAFTAX_OBS_RETURN_VIEW
         // 32x32 tiles; ceil-div over (num_envs, OBS_DIM).
         const int TILE = 32;
         dim3 block_dim(TILE, TILE);
         dim3 grid_dim((num_envs + TILE - 1) / TILE,
                       (OBS_DIM   + TILE - 1) / TILE);
-        transpose_obs_kernel<<<grid_dim, block_dim>>>(
+        transpose_obs_kernel<<<grid_dim, block_dim, 0, stream>>>(
             obs_t.data_ptr<float>(),
             obs.data_ptr<float>(),
             num_envs
@@ -105,93 +215,217 @@ public:
     }
 
     torch::Tensor reset() {
+        cudaStream_t stream = at::cuda::getCurrentCUDAStream();
         int block = 256;
         int grid = (num_envs + block - 1) / block;
-        reset_kernel<<<grid, block>>>(
+        reset_kernel<<<grid, block, 0, stream>>>(
             (EnvState*)states.data_ptr(),
             obs_t.data_ptr<float>(),
             num_envs, seed
         );
-        maybe_launch_transpose();
+        maybe_launch_transpose(stream);
         step_count = 0;
         return obs;
     }
+
+    // Launch the 3-kernel + cub split-kernel sequence on the given
+    // stream. Reads actions from `actions_ptr`. Used both during
+    // graph capture (stream is in capture mode) and from the eager
+    // fallback path.
+    void launch_split_kernels(cudaStream_t stream,
+                              const int32_t* actions_ptr,
+                              uint64_t reset_seed) {
+        int block = 64;
+        int grid = (num_envs + block - 1) / block;
+        int obs_block = 32;
+        int obs_grid = (num_envs + obs_block - 1) / obs_block;
+
+        step_only_kernel<<<grid, block, 0, stream>>>(
+            (EnvState*)states.data_ptr(),
+            actions_ptr,
+            rewards.data_ptr<float>(),
+            dones.data_ptr<int8_t>(),
+            num_envs
+        );
+        thrust::counting_iterator<int32_t> ids(0);
+        cub::DeviceSelect::Flagged(
+            cub_temp.data_ptr(), cub_temp_bytes,
+            ids,
+            dones.data_ptr<int8_t>(),
+            done_indices.data_ptr<int32_t>(),
+            num_done.data_ptr<int32_t>(),
+            (int64_t)num_envs,
+            stream);
+        int wg_grid = num_envs < 1024 ? num_envs : 1024;
+        worldgen_done_kernel<<<wg_grid, 256, 0, stream>>>(
+            (EnvState*)states.data_ptr(),
+            done_indices.data_ptr<int32_t>(),
+            num_done.data_ptr<int32_t>(),
+            num_envs, reset_seed
+        );
+        obs_only_kernel<<<obs_grid, obs_block, 0, stream>>>(
+            (EnvState*)states.data_ptr(),
+            obs_t.data_ptr<float>(),
+            num_envs
+        );
+        maybe_launch_transpose(stream);
+    }
+
+#if CRAFTAX_STEP_USE_GRAPH
+    // Build the captured graph by stream-capturing
+    // launch_split_kernels on graph_stream_ with the initial
+    // reset_seed. Identifies the worldgen_done_kernel node by walking
+    // the captured graph and matching the function symbol; caches that
+    // handle so subsequent steps can patch reset_seed without
+    // re-walking. Called lazily on the first step() invocation.
+    void build_graph(uint64_t initial_reset_seed) {
+        // Begin capture. ThreadLocal mode keeps the capture local to
+        // this host thread — torch's caching allocator can do
+        // allocations on side streams in other threads, which would
+        // pollute Global capture.
+        CRAFTAX_CHECK_CUDA(
+            cudaStreamBeginCapture(graph_stream_, cudaStreamCaptureModeThreadLocal),
+            "cudaStreamBeginCapture failed");
+
+        launch_split_kernels(graph_stream_,
+                             actions_stable.data_ptr<int32_t>(),
+                             initial_reset_seed);
+
+        CRAFTAX_CHECK_CUDA(
+            cudaStreamEndCapture(graph_stream_, &graph_),
+            "cudaStreamEndCapture failed");
+
+        // Walk the captured graph to find the worldgen_done_kernel
+        // node. Match by function symbol — DeviceSelect::Flagged
+        // inserts several internal kernel nodes too, so positional
+        // indexing would be brittle.
+        size_t num_nodes = 0;
+        CRAFTAX_CHECK_CUDA(
+            cudaGraphGetNodes(graph_, nullptr, &num_nodes),
+            "cudaGraphGetNodes(count) failed");
+        std::vector<cudaGraphNode_t> nodes(num_nodes);
+        CRAFTAX_CHECK_CUDA(
+            cudaGraphGetNodes(graph_, nodes.data(), &num_nodes),
+            "cudaGraphGetNodes(fill) failed");
+
+        worldgen_node_ = nullptr;
+        for (size_t i = 0; i < num_nodes; ++i) {
+            cudaGraphNodeType type = cudaGraphNodeTypeEmpty;
+            if (cudaGraphNodeGetType(nodes[i], &type) != cudaSuccess) continue;
+            if (type != cudaGraphNodeTypeKernel) continue;
+            cudaKernelNodeParams params{};
+            if (cudaGraphKernelNodeGetParams(nodes[i], &params) != cudaSuccess) continue;
+            if (params.func == (void*)worldgen_done_kernel) {
+                worldgen_node_ = nodes[i];
+                break;
+            }
+        }
+        TORCH_CHECK(worldgen_node_ != nullptr,
+                    "did not find worldgen_done_kernel node in captured graph");
+
+        // Pre-fill the worldgen kernel-node params we'll patch every
+        // step. Pointer-args are stable for the env's lifetime; only
+        // wg_arg_reset_seed_ is updated by the per-step path.
+        wg_arg_states_     = (EnvState*)states.data_ptr();
+        wg_arg_done_idx_   = done_indices.data_ptr<int32_t>();
+        wg_arg_num_done_   = num_done.data_ptr<int32_t>();
+        wg_arg_num_envs_   = num_envs;
+        wg_arg_reset_seed_ = initial_reset_seed;
+        wg_kernel_args_[0] = &wg_arg_states_;
+        wg_kernel_args_[1] = &wg_arg_done_idx_;
+        wg_kernel_args_[2] = &wg_arg_num_done_;
+        wg_kernel_args_[3] = &wg_arg_num_envs_;
+        wg_kernel_args_[4] = &wg_arg_reset_seed_;
+
+        int wg_grid_dim = num_envs < 1024 ? num_envs : 1024;
+        wg_kparams_.func           = (void*)worldgen_done_kernel;
+        wg_kparams_.gridDim        = dim3(wg_grid_dim, 1, 1);
+        wg_kparams_.blockDim       = dim3(256, 1, 1);
+        wg_kparams_.sharedMemBytes = 0;
+        wg_kparams_.kernelParams   = wg_kernel_args_;
+        wg_kparams_.extra          = nullptr;
+
+        CRAFTAX_CHECK_CUDA(
+            cudaGraphInstantiate(&graph_exec_, graph_, nullptr, nullptr, 0),
+            "cudaGraphInstantiate failed");
+
+        graph_initialized_ = true;
+    }
+#endif
 
     std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> step(torch::Tensor actions) {
         TORCH_CHECK(actions.device().is_cuda(), "actions must be on CUDA");
         TORCH_CHECK(actions.dtype() == torch::kInt32, "actions must be int32");
 
+        cudaStream_t user_stream = at::cuda::getCurrentCUDAStream();
         step_count++;
-        // Step kernel block size: 64 (2 warps/block). Maximizes grid
-        // count for a given env count under the __launch_bounds__(256, 4)
-        // contract.
-        int block = 64;
-        int grid = (num_envs + block - 1) / block;
-        // Smaller block for autoreset_obs_kernel: at low num_envs the launch
-        // grid is tiny (4 blocks for NE=1024), so smaller blocks expose more
-        // parallelism. With transposed coalesced stores, warp-aligned blocks
-        // of 64 keep the same store coalescing properties (32-thread warps
-        // still write 32 contiguous floats) but quadruple the grid count.
-        int obs_block = 32;
-        int obs_grid = (num_envs + obs_block - 1) / obs_block;
         uint64_t reset_seed = seed + step_count * 1000000ULL;
 
+#if CRAFTAX_STEP_USE_GRAPH
         if (use_split_kernels) {
-            // Split: (1) step logic (uniform), (2) compact done indices via
-            // cub::DeviceSelect::Flagged, (3) cooperative block-per-env
-            // worldgen over only done envs (parallel angle precompute,
-            // parallel Perlin sweep, Wang-hash for ore/tree rolls so no
-            // sequential Philox), (4) uniform obs build over all envs.
-            //
-            // Lifting worldgen out of autoreset_obs_kernel removes the
-            // intra-warp divergence where lane 0 of done warps stalled the
-            // entire warp through serial generate_world. Now the obs kernel
-            // runs uniformly (every warp does the 1345-float coalesced
-            // transposed write) and the worldgen kernel runs only on done
-            // envs (~0.5% of envs typically), with the 64x64 Perlin loop
-            // parallelised across the block's threads.
-            step_only_kernel<<<grid, block>>>(
-                (EnvState*)states.data_ptr(),
-                actions.data_ptr<int32_t>(),
-                rewards.data_ptr<float>(),
-                dones.data_ptr<int8_t>(),
-                num_envs
-            );
-            // (2) Compact done indices.
-            thrust::counting_iterator<int32_t> ids(0);
-            cub::DeviceSelect::Flagged(
-                cub_temp.data_ptr(), cub_temp_bytes,
-                ids,
-                dones.data_ptr<int8_t>(),
-                done_indices.data_ptr<int32_t>(),
-                num_done.data_ptr<int32_t>(),
-                (int64_t)num_envs);
-            // (3) Cooperative block-per-env worldgen. Grid sized to
-            // a fixed cap that fully populates the SMs; the kernel's
-            // grid-stride loop iterates over the actual num_done envs.
-            // H100 has 132 SMs × 6 blocks/SM (register-limited) ~ 792
-            // resident blocks; launching 1024 is enough headroom while
-            // keeping launch overhead bounded vs the previous num_envs
-            // grid (which scaled launch cost linearly with num_envs but
-            // 99% of blocks early-exited).
-            int wg_grid = num_envs < 1024 ? num_envs : 1024;
-            worldgen_done_kernel<<<wg_grid, 256>>>(
-                (EnvState*)states.data_ptr(),
-                done_indices.data_ptr<int32_t>(),
-                num_done.data_ptr<int32_t>(),
-                num_envs, reset_seed
-            );
-            // (4) Uniform obs build for all envs (no worldgen divergence).
-            obs_only_kernel<<<obs_grid, obs_block>>>(
-                (EnvState*)states.data_ptr(),
-                obs_t.data_ptr<float>(),
-                num_envs
-            );
-            maybe_launch_transpose();
+            // 1. Have the user's stream signal that any prior writes
+            //    to `actions` are visible.
+            CRAFTAX_CHECK_CUDA(
+                cudaEventRecord(user_to_graph_, user_stream),
+                "cudaEventRecord(user_to_graph_) failed");
+            CRAFTAX_CHECK_CUDA(
+                cudaStreamWaitEvent(graph_stream_, user_to_graph_, 0),
+                "cudaStreamWaitEvent(graph_stream_) failed");
+
+            // 2. Copy user's actions into the stable buffer the
+            //    captured graph reads from. This memcpy is *not* part
+            //    of the captured graph — it runs on graph_stream_
+            //    each step before the graph launches.
+            CRAFTAX_CHECK_CUDA(
+                cudaMemcpyAsync(
+                    actions_stable.data_ptr<int32_t>(),
+                    actions.data_ptr<int32_t>(),
+                    num_envs * sizeof(int32_t),
+                    cudaMemcpyDeviceToDevice,
+                    graph_stream_),
+                "cudaMemcpyAsync(actions -> actions_stable) failed");
+
+            // 3. Build the graph on the first step; subsequent steps
+            //    just patch reset_seed and replay.
+            if (!graph_initialized_) {
+                build_graph(reset_seed);
+                CRAFTAX_CHECK_CUDA(
+                    cudaGraphLaunch(graph_exec_, graph_stream_),
+                    "cudaGraphLaunch (initial) failed");
+            } else {
+                wg_arg_reset_seed_ = reset_seed;
+                CRAFTAX_CHECK_CUDA(
+                    cudaGraphExecKernelNodeSetParams(
+                        graph_exec_, worldgen_node_, &wg_kparams_),
+                    "cudaGraphExecKernelNodeSetParams(worldgen) failed");
+                CRAFTAX_CHECK_CUDA(
+                    cudaGraphLaunch(graph_exec_, graph_stream_),
+                    "cudaGraphLaunch failed");
+            }
+
+            // 4. Have the user stream wait for the graph to finish so
+            //    subsequent torch ops see the obs/rewards/dones writes.
+            CRAFTAX_CHECK_CUDA(
+                cudaEventRecord(graph_to_user_, graph_stream_),
+                "cudaEventRecord(graph_to_user_) failed");
+            CRAFTAX_CHECK_CUDA(
+                cudaStreamWaitEvent(user_stream, graph_to_user_, 0),
+                "cudaStreamWaitEvent(user_stream) failed");
+
+            return {obs, rewards, dones};
+        }
+#endif
+
+        // Eager (non-graph) fallback path. Used when use_split_kernels
+        // is false (legacy fused step_kernel) or when CRAFTAX_STEP_USE_GRAPH=0.
+        if (use_split_kernels) {
+            launch_split_kernels(user_stream,
+                                 actions.data_ptr<int32_t>(),
+                                 reset_seed);
         } else {
-            // Legacy fused step_kernel now also writes the (OBS_DIM, num_envs)
-            // transposed layout into obs_t (consistent with the split path).
-            step_kernel<<<grid, block>>>(
+            int block = 64;
+            int grid = (num_envs + block - 1) / block;
+            step_kernel<<<grid, block, 0, user_stream>>>(
                 (EnvState*)states.data_ptr(),
                 actions.data_ptr<int32_t>(),
                 obs_t.data_ptr<float>(),
@@ -199,7 +433,7 @@ public:
                 dones.data_ptr<int8_t>(),
                 num_envs, reset_seed
             );
-            maybe_launch_transpose();
+            maybe_launch_transpose(user_stream);
         }
         return {obs, rewards, dones};
     }

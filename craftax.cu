@@ -556,6 +556,10 @@ __device__ void update_intrinsics(EnvState& s, int action) {
 // between successive feature indices. stride=1 = original AoS layout
 // (obs[idx*OBS_DIM + feature]); stride=num_envs = transposed layout
 // (obs[feature*num_envs + idx]).
+//
+// Uses __stwt() (write-through, no L1 caching) for the transposed layout
+// since each obs entry is written once and not re-read by this kernel —
+// caching would only pollute L1 with data we don't reuse.
 template<int STRIDE_IS_ONE>
 __device__ __forceinline__ void build_observation_strided(
     const EnvState& s, float* obs, int stride
@@ -563,8 +567,12 @@ __device__ __forceinline__ void build_observation_strided(
     int pr = s.player_r, pc = s.player_c;
     int obs_idx = 0;
     auto W = [&](float v) {
-        if (STRIDE_IS_ONE) obs[obs_idx++] = v;
-        else { obs[obs_idx * stride] = v; obs_idx++; }
+        if (STRIDE_IS_ONE) {
+            obs[obs_idx++] = v;
+        } else {
+            __stwt(obs + obs_idx * stride, v);
+            obs_idx++;
+        }
     };
 
     for (int dr = -3; dr <= 3; dr++) {

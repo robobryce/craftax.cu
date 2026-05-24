@@ -748,7 +748,8 @@ extern "C" __global__ void transpose_obs_kernel(
 }
 
 // Step kernel: game logic only, marks dones but does NOT auto-reset
-extern "C" __global__ void step_only_kernel(
+extern "C" __global__ __launch_bounds__(256, 4)
+void step_only_kernel(
     EnvState* states, const int32_t* actions,
     float* rewards, int8_t* dones,
     int num_envs
@@ -833,6 +834,12 @@ extern "C" __global__ void worldgen_done_kernel(
     // Perlin sweep. Removes 4 trig ops per cell from the inner loop.
     __shared__ float s_cos[4 * 100];
     __shared__ float s_sin[4 * 100];
+    // Unpacked scratch map: 4096 bytes. Threads write their own cell with
+    // a plain byte store (no atomics, no race) and a final pack pass
+    // produces the 2048-byte 4-bit-packed s.map_packed in one cooperative
+    // sweep. Eliminates 8192 global atomicAnd/atomicOr operations per env
+    // that dominated the kernel's long-scoreboard stalls.
+    __shared__ uint8_t s_map[MAP_SIZE * MAP_SIZE];
     __shared__ curandStatePhilox4_32_10_t s_rng;
 
     // Persistent grid-stride loop: each block iterates over its slice of
@@ -889,10 +896,19 @@ extern "C" __global__ void worldgen_done_kernel(
         }
         __syncthreads();
 
-        // (1) Cooperatively zero the packed map to all-GRASS.
-        int n_packed = MAP_SIZE * MAP_PACKED_ROW; // 2048
-        for (int i = tid; i < n_packed; i += bsz)
-            s.map_packed[i] = (uint8_t)((BLK_GRASS) | (BLK_GRASS << 4));
+        // (1) Cooperatively initialize the unpacked scratch map to GRASS.
+        // Use 4-byte stores: 4096 bytes / 4 = 1024 dwords. (Most cells
+        // will be overwritten by the Perlin sweep but cells outside the
+        // sweep — none in this kernel — would default to GRASS, matching
+        // the legacy semantics.)
+        constexpr uint32_t GRASS_DWORD =
+            (uint32_t)BLK_GRASS
+          | ((uint32_t)BLK_GRASS << 8)
+          | ((uint32_t)BLK_GRASS << 16)
+          | ((uint32_t)BLK_GRASS << 24);
+        int n_dwords = (MAP_SIZE * MAP_SIZE) >> 2; // 1024
+        uint32_t* s_map32 = reinterpret_cast<uint32_t*>(s_map);
+        for (int i = tid; i < n_dwords; i += bsz) s_map32[i] = GRASS_DWORD;
         __syncthreads();
 
         // (2) Cooperatively run the Perlin loop. Each thread takes a stride
@@ -946,48 +962,40 @@ extern "C" __global__ void worldgen_done_kernel(
                 if (tree_roll > 0.8f) blk = BLK_TREE;
             }
 
-            // Each cell sets its own nibble; two threads can race on the same
-            // byte (adjacent c-values within the same row). Use 32-bit atomics
-            // on the word containing this byte to avoid data-race UB.
-            int byte_idx = r * MAP_PACKED_ROW + (c >> 1);
-            int shift = (c & 1) ? 4 : 0;
-            uint32_t* word_ptr = (uint32_t*)(&s.map_packed[byte_idx & ~3u]);
-            int word_shift = ((byte_idx & 3u) * 8) + shift;
-            uint32_t mask = 0xFu << word_shift;
-            uint32_t val_bits = ((uint32_t)blk & 0xFu) << word_shift;
-            atomicAnd(word_ptr, ~mask);
-            atomicOr(word_ptr, val_bits);
+            // Each cell writes its own byte in unpacked scratch. No atomics
+            // needed: distinct cells have distinct indices.
+            s_map[r * MAP_SIZE + c] = (uint8_t)blk;
         }
         __syncthreads();
 
         // (3a) Parallel diamond check: every thread scans its slice of
-        // the 4096 cells and OR-reduces into a shared flag. Replaces the
-        // serial 64x64 tid-0 sweep that dominated this stage.
+        // the 4096 cells in shmem and OR-reduces into a shared flag.
         __shared__ int s_has_diamond;
         if (tid == 0) s_has_diamond = 0;
         __syncthreads();
         int my_diamond = 0;
         for (int i = tid; i < total_cells; i += bsz) {
-            int r = i / MAP_SIZE;
-            int c = i - r * MAP_SIZE;
-            if (map_get(s, r, c) == BLK_DIAMOND) my_diamond = 1;
+            if (s_map[i] == BLK_DIAMOND) my_diamond = 1;
         }
         if (my_diamond) atomicOr(&s_has_diamond, 1);
         __syncthreads();
 
         // (3b) Thread 0 finishes the worldgen (player init, mob clears,
         // diamond fixup using the still-warm Philox state, etc).
+        // The diamond fixup and player-spawn-grass writes operate on the
+        // unpacked shmem map; the final pack pass below produces the
+        // 4-bit-packed s.map_packed in global.
         if (tid == 0) {
-            // Player spawn cell forced to GRASS
-            map_set(s, center, center, BLK_GRASS);
+            // Player spawn cell forced to GRASS (in shmem; gets packed below).
+            s_map[center * MAP_SIZE + center] = (uint8_t)BLK_GRASS;
 
             // Diamond fixup (rare)
             if (!s_has_diamond) {
                 for (int attempts = 0; attempts < 1000; attempts++) {
                     int r = rand_int(&s_rng, MAP_SIZE);
                     int c = rand_int(&s_rng, MAP_SIZE);
-                    if (map_get(s, r, c) == BLK_STONE) {
-                        map_set(s, r, c, BLK_DIAMOND);
+                    if (s_map[r * MAP_SIZE + c] == BLK_STONE) {
+                        s_map[r * MAP_SIZE + c] = (uint8_t)BLK_DIAMOND;
                         break;
                     }
                 }
@@ -1010,6 +1018,32 @@ extern "C" __global__ void worldgen_done_kernel(
             for (int i = 0; i < NUM_ACHIEVEMENTS; i++) s.achievements[i] = false;
             s.timestep = 0;
             s.light_level = 1.0f;
+        }
+        __syncthreads();
+
+        // (4) Cooperative pack pass: pack s_map's 4096 unpacked bytes into
+        // s.map_packed's 2048 4-bit-packed bytes. Each output byte holds
+        // two adjacent cells (low nibble = even c, high nibble = odd c).
+        // We write 4 output bytes (one dword = 8 input bytes) per thread
+        // step to coalesce the global-memory store.
+        int n_pack_dwords = (MAP_SIZE * MAP_PACKED_ROW) >> 2; // 512
+        uint32_t* g_map32 = reinterpret_cast<uint32_t*>(s.map_packed);
+        for (int i = tid; i < n_pack_dwords; i += bsz) {
+            // Each output dword (4 bytes) packs 8 input cells.
+            // Output dword i covers input bytes s_map[8*i .. 8*i+8).
+            int base = i * 8;
+            uint32_t b0 = s_map[base + 0] & 0xFu;
+            uint32_t b1 = s_map[base + 1] & 0xFu;
+            uint32_t b2 = s_map[base + 2] & 0xFu;
+            uint32_t b3 = s_map[base + 3] & 0xFu;
+            uint32_t b4 = s_map[base + 4] & 0xFu;
+            uint32_t b5 = s_map[base + 5] & 0xFu;
+            uint32_t b6 = s_map[base + 6] & 0xFu;
+            uint32_t b7 = s_map[base + 7] & 0xFu;
+            uint32_t out =
+                  (b0      ) | (b1 <<  4) | (b2 <<  8) | (b3 << 12)
+                | (b4 << 16) | (b5 << 20) | (b6 << 24) | (b7 << 28);
+            g_map32[i] = out;
         }
         __syncthreads();
     }

@@ -208,7 +208,7 @@ __device__ void do_crafting(EnvState& s, int action) {
     }
 }
 
-__device__ void do_action(EnvState& s) {
+__device__ void do_action(EnvState& s, uint64_t* rng_p) {
     int tr = s.player_r + DIR_DR[s.player_dir];
     int tc = s.player_c + DIR_DC[s.player_dir];
     if (!in_bounds(tr, tc)) return;
@@ -287,7 +287,7 @@ __device__ void do_action(EnvState& s) {
             }
             break;
         case BLK_GRASS:
-            if (rand_f(&s.rng) < 0.1f) {
+            if (rand_f(rng_p) < 0.1f) {
                 s.inv[5] = min_i(9, s.inv[5] + 1);
                 s.achievements[ACH_COLLECT_SAPLING] = true;
             }
@@ -366,7 +366,7 @@ __device__ bool can_move_mob(const EnvState& s, int r, int c) {
     return true;
 }
 
-__device__ void update_mobs(EnvState& s) {
+__device__ void update_mobs(EnvState& s, uint64_t* rng_p) {
     int pr = s.player_r, pc = s.player_c;
 
     for (int i = 0; i < MAX_ZOMBIES; i++) {
@@ -385,14 +385,14 @@ __device__ void update_mobs(EnvState& s) {
         s.zombie_cd[i] = max_i(0, s.zombie_cd[i] - 1);
 
         int dr = 0, dc = 0;
-        if (dist < 10 && rand_f(&s.rng) < 0.75f) {
+        if (dist < 10 && rand_f(rng_p) < 0.75f) {
             int adr = abs(pr - zr), adc = abs(pc - zc);
-            if (adr > adc || (adr == adc && rand_f(&s.rng) < 0.5f))
+            if (adr > adc || (adr == adc && rand_f(rng_p) < 0.5f))
                 dr = sign_i(pr - zr);
             else
                 dc = sign_i(pc - zc);
         } else {
-            int d = rand_int(&s.rng, 4);
+            int d = rand_int(rng_p, 4);
             dr = DIR_DR[d+1]; dc = DIR_DC[d+1];
         }
         int nr = zr + dr, nc = zc + dc;
@@ -408,7 +408,7 @@ __device__ void update_mobs(EnvState& s) {
 
         if (dist >= MOB_DESPAWN_DIST) { s.cow_mask[i] = false; continue; }
 
-        int d = rand_int(&s.rng, 8);
+        int d = rand_int(rng_p, 8);
         if (d < 4) {
             int dr = DIR_DR[d+1], dc2 = DIR_DC[d+1];
             int nr = cr + dr, nc = cc + dc2;
@@ -441,17 +441,17 @@ __device__ void update_mobs(EnvState& s) {
         s.skel_cd[i] = max_i(0, s.skel_cd[i] - 1);
 
         int dr = 0, dc = 0;
-        bool random_move = rand_f(&s.rng) < 0.15f;
+        bool random_move = rand_f(rng_p) < 0.15f;
         if (!random_move) {
             if (dist >= 10) {
                 int adr = abs(pr - sr), adc = abs(pc - sc);
-                if (adr > adc || (adr == adc && rand_f(&s.rng) < 0.5f))
+                if (adr > adc || (adr == adc && rand_f(rng_p) < 0.5f))
                     dr = sign_i(pr - sr);
                 else
                     dc = sign_i(pc - sc);
             } else if (dist <= 3) {
                 int adr = abs(pr - sr), adc = abs(pc - sc);
-                if (adr > adc || (adr == adc && rand_f(&s.rng) < 0.5f))
+                if (adr > adc || (adr == adc && rand_f(rng_p) < 0.5f))
                     dr = -sign_i(pr - sr);
                 else
                     dc = -sign_i(pc - sc);
@@ -460,7 +460,7 @@ __device__ void update_mobs(EnvState& s) {
             }
         }
         if (random_move) {
-            int d = rand_int(&s.rng, 4);
+            int d = rand_int(rng_p, 4);
             dr = DIR_DR[d+1]; dc = DIR_DC[d+1];
         }
         int nr = sr + dr, nc = sc + dc;
@@ -491,7 +491,7 @@ __device__ void update_mobs(EnvState& s) {
     }
 }
 
-__device__ void spawn_mobs(EnvState& s) {
+__device__ void spawn_mobs(EnvState& s, uint64_t* rng_p) {
     int pr = s.player_r, pc = s.player_c;
 
     int n_cows = 0, n_zombies = 0, n_skels = 0;
@@ -501,8 +501,8 @@ __device__ void spawn_mobs(EnvState& s) {
 
     auto try_spawn = [&](int min_dist, int max_dist, bool need_grass, bool need_path, int* out_r, int* out_c) -> bool {
         for (int attempts = 0; attempts < 20; attempts++) {
-            int r = rand_int(&s.rng, MAP_SIZE);
-            int c = rand_int(&s.rng, MAP_SIZE);
+            int r = rand_int(rng_p, MAP_SIZE);
+            int c = rand_int(rng_p, MAP_SIZE);
             int dist = l1_dist(r, c, pr, pc);
             if (dist < min_dist || dist >= max_dist) continue;
             if (has_mob_at(s, r, c)) continue;
@@ -517,7 +517,7 @@ __device__ void spawn_mobs(EnvState& s) {
         return false;
     };
 
-    if (n_cows < MAX_COWS && rand_f(&s.rng) < 0.1f) {
+    if (n_cows < MAX_COWS && rand_f(rng_p) < 0.1f) {
         int r, c;
         if (try_spawn(3, MOB_DESPAWN_DIST, true, false, &r, &c)) {
             for (int i = 0; i < MAX_COWS; i++) {
@@ -530,7 +530,7 @@ __device__ void spawn_mobs(EnvState& s) {
     }
 
     float zombie_chance = 0.02f + 0.1f * (1.0f - s.light_level) * (1.0f - s.light_level);
-    if (n_zombies < MAX_ZOMBIES && rand_f(&s.rng) < zombie_chance) {
+    if (n_zombies < MAX_ZOMBIES && rand_f(rng_p) < zombie_chance) {
         int r, c;
         if (try_spawn(9, MOB_DESPAWN_DIST, false, false, &r, &c)) {
             for (int i = 0; i < MAX_ZOMBIES; i++) {
@@ -543,7 +543,7 @@ __device__ void spawn_mobs(EnvState& s) {
         }
     }
 
-    if (n_skels < MAX_SKELETONS && rand_f(&s.rng) < 0.05f) {
+    if (n_skels < MAX_SKELETONS && rand_f(rng_p) < 0.05f) {
         int r, c;
         if (try_spawn(9, MOB_DESPAWN_DIST, false, true, &r, &c)) {
             for (int i = 0; i < MAX_SKELETONS; i++) {
@@ -964,14 +964,24 @@ void step_only_kernel(
 
     if (s.is_sleeping) action = ACT_NOOP;
 
+    // Hoist s.rng into a register-resident local so per-call read-modify-
+    // write traffic to global memory disappears. xorshift64* updates are
+    // 3 XOR-shifts + 1 mul on a single uint64_t — keeping it in a register
+    // saves one global LD+ST pair on every rand_f / rand_int (currently
+    // 5-15 calls per step depending on action and mob configuration).
+    uint64_t local_rng = s.rng;
+
     do_crafting(s, action);
-    if (action == ACT_DO) do_action(s);
+    if (action == ACT_DO) do_action(s, &local_rng);
     if (action >= ACT_PLACE_STONE && action <= ACT_PLACE_PLANT) place_block(s, action);
     move_player(s, action);
-    update_mobs(s);
-    spawn_mobs(s);
+    update_mobs(s, &local_rng);
+    spawn_mobs(s, &local_rng);
     update_plants(s);
     update_intrinsics(s, actions[idx]);
+
+    // Persist rng state back to global EnvState for subsequent steps.
+    s.rng = local_rng;
 
     for (int i = 0; i < NUM_INVENTORY; i++)
         s.inv[i] = clamp_i(s.inv[i], 0, 9);
@@ -1313,14 +1323,18 @@ extern "C" __global__ void step_kernel(
 
     if (s.is_sleeping) action = ACT_NOOP;
 
+    uint64_t local_rng = s.rng;
+
     do_crafting(s, action);
-    if (action == ACT_DO) do_action(s);
+    if (action == ACT_DO) do_action(s, &local_rng);
     if (action >= ACT_PLACE_STONE && action <= ACT_PLACE_PLANT) place_block(s, action);
     move_player(s, action);
-    update_mobs(s);
-    spawn_mobs(s);
+    update_mobs(s, &local_rng);
+    spawn_mobs(s, &local_rng);
     update_plants(s);
     update_intrinsics(s, actions[idx]);
+
+    s.rng = local_rng;
 
     for (int i = 0; i < NUM_INVENTORY; i++)
         s.inv[i] = clamp_i(s.inv[i], 0, 9);

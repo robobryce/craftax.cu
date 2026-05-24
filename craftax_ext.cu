@@ -1,5 +1,7 @@
 // PyTorch C++ extension wrapper for Craftax CUDA kernels
 #include <torch/extension.h>
+#include <cub/cub.cuh>
+#include <thrust/iterator/counting_iterator.h>
 #include "craftax.cuh"
 
 // Forward declare kernels
@@ -7,6 +9,8 @@ extern "C" __global__ void reset_kernel(EnvState* states, float* obs, int num_en
 extern "C" __global__ void step_kernel(EnvState* states, const int32_t* actions, float* obs, float* rewards, int8_t* dones, int num_envs, uint64_t reset_seed);
 extern "C" __global__ void step_only_kernel(EnvState* states, const int32_t* actions, float* rewards, int8_t* dones, int num_envs);
 extern "C" __global__ void autoreset_obs_kernel(EnvState* states, const int8_t* dones, float* obs, int num_envs, uint64_t reset_seed);
+extern "C" __global__ void worldgen_done_kernel(EnvState* states, const int32_t* done_indices, const int32_t* num_done, int num_envs, uint64_t reset_seed);
+extern "C" __global__ void obs_only_kernel(const EnvState* states, float* obs, int num_envs);
 extern "C" __global__ void transpose_obs_kernel(const float* obs_t, float* obs, int num_envs);
 extern "C" __global__ void get_maps_kernel(const EnvState* states, int8_t* out, int num_envs);
 extern "C" __global__ void sample_prng_kernel(const EnvState* states, float* out, int num_envs, int n_per_env);
@@ -36,6 +40,14 @@ public:
                               // that transpose_obs_kernel copies obs_t into.
     torch::Tensor rewards;
     torch::Tensor dones;
+    // Compaction buffers for the split-kernel autoreset path:
+    //   done_indices[0..num_done) — env-ids of envs flagged done last step
+    //   num_done                  — single int32 written by cub::DeviceSelect::Flagged
+    //   cub_temp                  — opaque scratch buffer for cub::DeviceSelect::Flagged
+    torch::Tensor done_indices;
+    torch::Tensor num_done;
+    torch::Tensor cub_temp;
+    size_t cub_temp_bytes;
     int num_envs;
     uint64_t seed;
     uint64_t step_count;
@@ -47,6 +59,7 @@ public:
         auto opts_byte = torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCUDA);
         auto opts_f32 = torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA);
         auto opts_i8 = torch::TensorOptions().dtype(torch::kInt8).device(torch::kCUDA);
+        auto opts_i32 = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
 
         int state_bytes = sizeof(EnvState) * num_envs;
         states = torch::zeros({state_bytes}, opts_byte);
@@ -59,6 +72,21 @@ public:
 #endif
         rewards = torch::zeros({num_envs}, opts_f32);
         dones = torch::zeros({num_envs}, opts_i8);
+        done_indices = torch::zeros({num_envs}, opts_i32);
+        num_done = torch::zeros({1}, opts_i32);
+
+        // Pre-query CUB temp storage once. Size depends only on num_items,
+        // so it is stable for the env's lifetime.
+        cub_temp_bytes = 0;
+        thrust::counting_iterator<int32_t> ids(0);
+        cub::DeviceSelect::Flagged(
+            nullptr, cub_temp_bytes,
+            ids,
+            (const int8_t*)nullptr,
+            (int32_t*)nullptr,
+            (int32_t*)nullptr,
+            (int64_t)num_envs);
+        cub_temp = torch::zeros({(int64_t)cub_temp_bytes}, opts_byte);
     }
 
     void maybe_launch_transpose() {
@@ -106,7 +134,19 @@ public:
         uint64_t reset_seed = seed + step_count * 1000000ULL;
 
         if (use_split_kernels) {
-            // Split: step logic first (uniform work), then autoreset+obs (divergent)
+            // Split: (1) step logic (uniform), (2) compact done indices via
+            // cub::DeviceSelect::Flagged, (3) cooperative block-per-env
+            // worldgen over only done envs (parallel angle precompute,
+            // parallel Perlin sweep, Wang-hash for ore/tree rolls so no
+            // sequential Philox), (4) uniform obs build over all envs.
+            //
+            // Lifting worldgen out of autoreset_obs_kernel removes the
+            // intra-warp divergence where lane 0 of done warps stalled the
+            // entire warp through serial generate_world. Now the obs kernel
+            // runs uniformly (every warp does the 1345-float coalesced
+            // transposed write) and the worldgen kernel runs only on done
+            // envs (~0.5% of envs typically), with the 64x64 Perlin loop
+            // parallelised across the block's threads.
             step_only_kernel<<<grid, block>>>(
                 (EnvState*)states.data_ptr(),
                 actions.data_ptr<int32_t>(),
@@ -114,11 +154,30 @@ public:
                 dones.data_ptr<int8_t>(),
                 num_envs
             );
-            autoreset_obs_kernel<<<obs_grid, obs_block>>>(
-                (EnvState*)states.data_ptr(),
+            // (2) Compact done indices.
+            thrust::counting_iterator<int32_t> ids(0);
+            cub::DeviceSelect::Flagged(
+                cub_temp.data_ptr(), cub_temp_bytes,
+                ids,
                 dones.data_ptr<int8_t>(),
-                obs_t.data_ptr<float>(),
+                done_indices.data_ptr<int32_t>(),
+                num_done.data_ptr<int32_t>(),
+                (int64_t)num_envs);
+            // (3) Cooperative block-per-env worldgen. Grid = num_envs (worst
+            // case); blocks beyond *num_done early-exit on the first
+            // compare. Block 256 cooperates over the 64x64 Perlin sweep
+            // (16 cells/thread). Shmem: 4*100 angles + 1 Philox state ~1.7KB.
+            worldgen_done_kernel<<<num_envs, 256>>>(
+                (EnvState*)states.data_ptr(),
+                done_indices.data_ptr<int32_t>(),
+                num_done.data_ptr<int32_t>(),
                 num_envs, reset_seed
+            );
+            // (4) Uniform obs build for all envs (no worldgen divergence).
+            obs_only_kernel<<<obs_grid, obs_block>>>(
+                (EnvState*)states.data_ptr(),
+                obs_t.data_ptr<float>(),
+                num_envs
             );
             maybe_launch_transpose();
         } else {

@@ -1086,20 +1086,13 @@ extern "C" __global__ void worldgen_done_kernel(
         }
         __syncthreads();
 
-        // (1) Cooperatively initialize the unpacked scratch map to GRASS.
-        // Use 4-byte stores: 4096 bytes / 4 = 1024 dwords. (Most cells
-        // will be overwritten by the Perlin sweep but cells outside the
-        // sweep — none in this kernel — would default to GRASS, matching
-        // the legacy semantics.)
-        constexpr uint32_t GRASS_DWORD =
-            (uint32_t)BLK_GRASS
-          | ((uint32_t)BLK_GRASS << 8)
-          | ((uint32_t)BLK_GRASS << 16)
-          | ((uint32_t)BLK_GRASS << 24);
-        int n_dwords = (MAP_SIZE * MAP_SIZE) >> 2; // 1024
-        uint32_t* s_map32 = reinterpret_cast<uint32_t*>(s_map);
-        for (int i = tid; i < n_dwords; i += bsz) s_map32[i] = GRASS_DWORD;
-        __syncthreads();
+        // (1) Skip the GRASS init pass — every cell in s_map is overwritten
+        // unconditionally by the Perlin sweep below (the cell loop covers
+        // the full 4096-cell grid and writes s_map[r*MAP_SIZE+c] = blk for
+        // every cell, since blk is initialized to BLK_GRASS at the top of
+        // the loop iteration). The init was kept as a "match legacy"
+        // comment but contributes nothing observable — the post-loop pack
+        // pass reads only locations that the sweep wrote.
 
         // (2) Cooperatively run the Perlin loop. Each thread takes a stride
         // of cells. Per-cell ore/tree rolls use a deterministic Wang-hash on
@@ -1202,21 +1195,48 @@ extern "C" __global__ void worldgen_done_kernel(
             // multiplies; happens once per env (not per angle/cell).
             s.rng = rng_seed64(reset_seed, (uint64_t)env_seed_id);
 
+            // Scalars and player position. Bool/int8 lone scalars are
+            // cheap to write serially; the bulk arrays go in parallel
+            // below this branch.
             s.player_r = center; s.player_c = center;
             s.player_dir = 4;
             s.health = 9; s.food = 9; s.drink = 9; s.energy = 9;
             s.is_sleeping = false;
             s.recover = 0; s.hunger = 0; s.thirst = 0; s.fatigue = 0;
-            for (int i = 0; i < NUM_INVENTORY; i++) s.inv[i] = 0;
-            for (int i = 0; i < MAX_ZOMBIES; i++)   { s.zombie_mask[i] = false; s.zombie_hp[i] = 0; s.zombie_cd[i] = 0; }
-            for (int i = 0; i < MAX_COWS; i++)      { s.cow_mask[i] = false; s.cow_hp[i] = 0; }
-            for (int i = 0; i < MAX_SKELETONS; i++) { s.skel_mask[i] = false; s.skel_hp[i] = 0; s.skel_cd[i] = 0; }
-            for (int i = 0; i < MAX_ARROWS; i++)    s.arrow_mask[i] = false;
-            for (int i = 0; i < MAX_PLANTS; i++)    { s.plant_mask[i] = false; s.plant_age[i] = 0; }
-            for (int i = 0; i < NUM_ACHIEVEMENTS; i++) s.achievements[i] = false;
             s.timestep = 0;
             s.light_level = 1.0f;
         }
+
+        // Parallelize the bulk inventory/mob/plant/achievement zero-init
+        // across the whole block. Each location is a distinct memory
+        // address so we can interleave writes with the tid==0 branch
+        // above without any sync. The total work is < 60 small writes
+        // per env, but at 256 threads we cover them in 1 stride per
+        // array. Combined with the pack pass below, the only explicit
+        // sync is the post-pack barrier so all this work is amortised
+        // against the pack-pass write latency.
+        // Note: tid==0 is doing serial work in the branch above
+        // (diamond fixup + scalar writes), so start parallel writes
+        // from tid >= 1.
+        if (tid >= 1 && tid <= NUM_INVENTORY) s.inv[tid - 1] = 0;
+        if (tid >= 1 && tid <= MAX_ZOMBIES) {
+            int i = tid - 1;
+            s.zombie_mask[i] = false; s.zombie_hp[i] = 0; s.zombie_cd[i] = 0;
+        }
+        if (tid >= 1 && tid <= MAX_COWS) {
+            int i = tid - 1;
+            s.cow_mask[i] = false; s.cow_hp[i] = 0;
+        }
+        if (tid >= 1 && tid <= MAX_SKELETONS) {
+            int i = tid - 1;
+            s.skel_mask[i] = false; s.skel_hp[i] = 0; s.skel_cd[i] = 0;
+        }
+        if (tid >= 1 && tid <= MAX_ARROWS) s.arrow_mask[tid - 1] = false;
+        if (tid >= 1 && tid <= MAX_PLANTS) {
+            int i = tid - 1;
+            s.plant_mask[i] = false; s.plant_age[i] = 0;
+        }
+        if (tid >= 1 && tid <= NUM_ACHIEVEMENTS) s.achievements[tid - 1] = false;
         __syncthreads();
 
         // (4) Cooperative pack pass: pack s_map's 4096 unpacked bytes into

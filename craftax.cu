@@ -552,9 +552,20 @@ __device__ void update_intrinsics(EnvState& s, int action) {
     if (s.recover < -15.0f) { s.health--; s.recover = 0; }
 }
 
-__device__ void build_observation(const EnvState& s, float* obs) {
+// Strided observation writer: writes OBS_DIM floats with the given stride
+// between successive feature indices. stride=1 = original AoS layout
+// (obs[idx*OBS_DIM + feature]); stride=num_envs = transposed layout
+// (obs[feature*num_envs + idx]).
+template<int STRIDE_IS_ONE>
+__device__ __forceinline__ void build_observation_strided(
+    const EnvState& s, float* obs, int stride
+) {
     int pr = s.player_r, pc = s.player_c;
     int obs_idx = 0;
+    auto W = [&](float v) {
+        if (STRIDE_IS_ONE) obs[obs_idx++] = v;
+        else { obs[obs_idx * stride] = v; obs_idx++; }
+    };
 
     for (int dr = -3; dr <= 3; dr++) {
         for (int dc = -4; dc <= 4; dc++) {
@@ -562,7 +573,7 @@ __device__ void build_observation(const EnvState& s, float* obs) {
             int8_t blk = (in_bounds(r, c)) ? map_get(s, r, c) : BLK_OUT_OF_BOUNDS;
 
             for (int b = 0; b < NUM_BLOCK_TYPES; b++)
-                obs[obs_idx++] = (blk == b) ? 1.0f : 0.0f;
+                W((blk == b) ? 1.0f : 0.0f);
 
             float mob_z = 0, mob_c = 0, mob_s = 0, mob_a = 0;
             if (in_bounds(r, c)) {
@@ -575,26 +586,39 @@ __device__ void build_observation(const EnvState& s, float* obs) {
                 for (int i = 0; i < MAX_ARROWS; i++)
                     if (s.arrow_mask[i] && s.arrow_r[i] == r && s.arrow_c[i] == c) mob_a = 1.0f;
             }
-            obs[obs_idx++] = mob_z;
-            obs[obs_idx++] = mob_c;
-            obs[obs_idx++] = mob_s;
-            obs[obs_idx++] = mob_a;
+            W(mob_z);
+            W(mob_c);
+            W(mob_s);
+            W(mob_a);
         }
     }
 
     for (int i = 0; i < NUM_INVENTORY; i++)
-        obs[obs_idx++] = (float)s.inv[i] / 10.0f;
+        W((float)s.inv[i] / 10.0f);
 
-    obs[obs_idx++] = (float)s.health / 10.0f;
-    obs[obs_idx++] = (float)s.food / 10.0f;
-    obs[obs_idx++] = (float)s.drink / 10.0f;
-    obs[obs_idx++] = (float)s.energy / 10.0f;
+    W((float)s.health / 10.0f);
+    W((float)s.food / 10.0f);
+    W((float)s.drink / 10.0f);
+    W((float)s.energy / 10.0f);
 
     for (int d = 1; d <= 4; d++)
-        obs[obs_idx++] = (s.player_dir == d) ? 1.0f : 0.0f;
+        W((s.player_dir == d) ? 1.0f : 0.0f);
 
-    obs[obs_idx++] = s.light_level;
-    obs[obs_idx++] = s.is_sleeping ? 1.0f : 0.0f;
+    W(s.light_level);
+    W(s.is_sleeping ? 1.0f : 0.0f);
+}
+
+__device__ __forceinline__ void build_observation(const EnvState& s, float* obs) {
+    build_observation_strided<1>(s, obs, 1);
+}
+
+// Writes obs in transposed (OBS_DIM, num_envs) layout: feature i for env idx
+// goes to obs_t[i * num_envs + idx]. Adjacent threads in a warp write
+// adjacent floats so stores coalesce.
+__device__ __forceinline__ void build_observation_transposed(
+    const EnvState& s, float* obs_t_base_for_env, int num_envs
+) {
+    build_observation_strided<0>(s, obs_t_base_for_env, num_envs);
 }
 
 // ============================================================
@@ -605,7 +629,40 @@ extern "C" __global__ void reset_kernel(EnvState* states, float* obs, int num_en
     if (idx >= num_envs) return;
 
     generate_world(states[idx], seed, idx);
-    build_observation(states[idx], obs + idx * OBS_DIM);
+    // Write directly into transposed layout for coalesced stores.
+    // 'obs' here is the (OBS_DIM, num_envs) scratch buffer.
+    build_observation_transposed(states[idx], obs + idx, num_envs);
+}
+
+// Tiled transpose: obs_t (OBS_DIM, num_envs) -> obs (num_envs, OBS_DIM).
+// 32x32 shared-memory tile + +1 padding to avoid bank conflicts on the
+// transposed read. Both reads and writes are coalesced.
+#define TRANSPOSE_TILE 32
+extern "C" __global__ void transpose_obs_kernel(
+    const float* __restrict__ obs_t, float* __restrict__ obs, int num_envs
+) {
+    __shared__ float tile[TRANSPOSE_TILE][TRANSPOSE_TILE + 1];
+
+    // Source coordinates: (feature_row, env_col) in (OBS_DIM, num_envs)
+    int feat_block = blockIdx.y * TRANSPOSE_TILE;
+    int env_block  = blockIdx.x * TRANSPOSE_TILE;
+    int tx = threadIdx.x;
+    int ty = threadIdx.y;
+
+    int feat_in = feat_block + ty;
+    int env_in  = env_block + tx;
+    if (feat_in < OBS_DIM && env_in < num_envs) {
+        tile[ty][tx] = obs_t[feat_in * num_envs + env_in];
+    }
+
+    __syncthreads();
+
+    // Destination coordinates: (env_row, feat_col) in (num_envs, OBS_DIM)
+    int env_out  = env_block + ty;
+    int feat_out = feat_block + tx;
+    if (env_out < num_envs && feat_out < OBS_DIM) {
+        obs[env_out * OBS_DIM + feat_out] = tile[tx][ty];
+    }
 }
 
 // Step kernel: game logic only, marks dones but does NOT auto-reset
@@ -655,7 +712,10 @@ extern "C" __global__ void step_only_kernel(
     dones[idx] = done ? 1 : 0;
 }
 
-// Auto-reset kernel: only runs on done envs, then builds obs for ALL envs
+// Auto-reset kernel: only runs on done envs, then builds obs for ALL envs.
+// Writes obs in transposed (OBS_DIM, num_envs) layout so stores coalesce
+// across the warp; a follow-up tiled transpose pass produces the
+// (num_envs, OBS_DIM) layout consumers expect.
 extern "C" __global__ void autoreset_obs_kernel(
     EnvState* states, const int8_t* dones,
     float* obs, int num_envs, uint64_t reset_seed
@@ -666,7 +726,8 @@ extern "C" __global__ void autoreset_obs_kernel(
     if (dones[idx]) {
         generate_world(states[idx], reset_seed, idx + num_envs);
     }
-    build_observation(states[idx], obs + idx * OBS_DIM);
+    // 'obs' here is the (OBS_DIM, num_envs) scratch buffer.
+    build_observation_transposed(states[idx], obs + idx, num_envs);
 }
 
 // Combined step kernel (for backward compat)

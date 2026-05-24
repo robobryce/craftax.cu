@@ -7,6 +7,7 @@ extern "C" __global__ void reset_kernel(EnvState* states, float* obs, int num_en
 extern "C" __global__ void step_kernel(EnvState* states, const int32_t* actions, float* obs, float* rewards, int8_t* dones, int num_envs, uint64_t reset_seed);
 extern "C" __global__ void step_only_kernel(EnvState* states, const int32_t* actions, float* rewards, int8_t* dones, int num_envs);
 extern "C" __global__ void autoreset_obs_kernel(EnvState* states, const int8_t* dones, float* obs, int num_envs, uint64_t reset_seed);
+extern "C" __global__ void transpose_obs_kernel(const float* obs_t, float* obs, int num_envs);
 extern "C" __global__ void get_maps_kernel(const EnvState* states, int8_t* out, int num_envs);
 extern "C" __global__ void sample_prng_kernel(const EnvState* states, float* out, int num_envs, int n_per_env);
 
@@ -17,7 +18,12 @@ static_assert(sizeof(EnvState) < 16384, "EnvState too large");
 class CraftaxEnv {
 public:
     torch::Tensor states;
-    torch::Tensor obs;
+    torch::Tensor obs;        // (num_envs, OBS_DIM) — what consumers see.
+    torch::Tensor obs_t;      // (OBS_DIM, num_envs) — transposed scratch
+                              // that autoreset_obs_kernel and reset_kernel
+                              // write into via coalesced stores. A
+                              // follow-up tiled transpose copies it into
+                              // `obs` in the consumer-visible layout.
     torch::Tensor rewards;
     torch::Tensor dones;
     int num_envs;
@@ -35,8 +41,22 @@ public:
         int state_bytes = sizeof(EnvState) * num_envs;
         states = torch::zeros({state_bytes}, opts_byte);
         obs = torch::zeros({num_envs, OBS_DIM}, opts_f32);
+        obs_t = torch::zeros({OBS_DIM, num_envs}, opts_f32);
         rewards = torch::zeros({num_envs}, opts_f32);
         dones = torch::zeros({num_envs}, opts_i8);
+    }
+
+    void launch_transpose() {
+        // 32x32 tiles; ceil-div over (num_envs, OBS_DIM).
+        const int TILE = 32;
+        dim3 block_dim(TILE, TILE);
+        dim3 grid_dim((num_envs + TILE - 1) / TILE,
+                      (OBS_DIM   + TILE - 1) / TILE);
+        transpose_obs_kernel<<<grid_dim, block_dim>>>(
+            obs_t.data_ptr<float>(),
+            obs.data_ptr<float>(),
+            num_envs
+        );
     }
 
     torch::Tensor reset() {
@@ -44,9 +64,10 @@ public:
         int grid = (num_envs + block - 1) / block;
         reset_kernel<<<grid, block>>>(
             (EnvState*)states.data_ptr(),
-            obs.data_ptr<float>(),
+            obs_t.data_ptr<float>(),
             num_envs, seed
         );
+        launch_transpose();
         step_count = 0;
         return obs;
     }
@@ -59,7 +80,7 @@ public:
         int block = 256;
         int grid = (num_envs + block - 1) / block;
         uint64_t reset_seed = seed + step_count * 1000000ULL;
-        
+
         if (use_split_kernels) {
             // Split: step logic first (uniform work), then autoreset+obs (divergent)
             step_only_kernel<<<grid, block>>>(
@@ -72,9 +93,10 @@ public:
             autoreset_obs_kernel<<<grid, block>>>(
                 (EnvState*)states.data_ptr(),
                 dones.data_ptr<int8_t>(),
-                obs.data_ptr<float>(),
+                obs_t.data_ptr<float>(),
                 num_envs, reset_seed
             );
+            launch_transpose();
         } else {
             step_kernel<<<grid, block>>>(
                 (EnvState*)states.data_ptr(),

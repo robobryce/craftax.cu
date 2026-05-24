@@ -724,7 +724,14 @@ extern "C" __global__ void step_only_kernel(
 // Writes obs in transposed (OBS_DIM, num_envs) layout so stores coalesce
 // across the warp; a follow-up tiled transpose pass produces the
 // (num_envs, OBS_DIM) layout consumers expect.
-extern "C" __global__ void autoreset_obs_kernel(
+//
+// __launch_bounds__(32, 32) tells the compiler we'll launch with at most
+// 32 threads/block and we want at least 32 blocks/SM resident. With 32
+// reg/thread on H100 (64K regs/SM), 32 blocks * 32 threads = 1024 threads
+// per SM is feasible (~50% theoretical occupancy out of max 2048). The
+// compiler can therefore avoid aggressive register expansion.
+extern "C" __global__ __launch_bounds__(32, 32)
+void autoreset_obs_kernel(
     EnvState* states, const int8_t* dones,
     float* obs, int num_envs, uint64_t reset_seed
 ) {

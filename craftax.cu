@@ -766,11 +766,44 @@ extern "C" __global__ void worldgen_done_kernel(
         EnvState& s = states[idx];
         int env_seed_id = idx + num_envs;
 
+        // Parallel angle generation: 32 lanes (one warp) cooperatively
+        // emit 400 angles via per-lane Philox subsequences. Each lane
+        // does one curand_init + skipahead_sequence + 4 curand_uniform4
+        // calls = 16 floats/lane. 32 lanes × 16 floats = 512 floats >
+        // 400 angles needed, so the last 112 floats are discarded.
+        // Replaces the serial tid-0 400-float draw loop that executed
+        // 400 sequential rand_f calls on lane 0 while 255 other threads
+        // sat at the barrier.
+        //
+        // Subsequence layout: lane k uses (subsequence = lane+1) so the
+        // streams are mutually disjoint (each Philox subsequence is 2^67
+        // counters; we draw at most 16 floats per lane per env). The
+        // live s_rng state used by the rare diamond-fixup loop gets
+        // initialized separately at offset 400 below.
+        //
+        // Layout: lane k owns angles[k*16 .. k*16+16). At index 16*32 =
+        // 512, we exceed 400, so lanes 25..31 produce some unused floats.
+        if (tid < 32) {
+            curandStatePhilox4_32_10_t lrng;
+            curand_init(reset_seed, env_seed_id, 0, &lrng);
+            skipahead_sequence((unsigned long long)(tid + 1), &lrng);
+            const float two_pi = 2.0f * 3.14159265f;
+            int base = tid * 16;
+            #pragma unroll
+            for (int q = 0; q < 4; q++) {
+                float4 r = curand_uniform4(&lrng);
+                int o = base + q * 4;
+                if (o + 0 < 400) s_angles[o + 0] = r.x * two_pi;
+                if (o + 1 < 400) s_angles[o + 1] = r.y * two_pi;
+                if (o + 2 < 400) s_angles[o + 2] = r.z * two_pi;
+                if (o + 3 < 400) s_angles[o + 3] = r.w * two_pi;
+            }
+        }
         if (tid == 0) {
-            curand_init(reset_seed, env_seed_id, 0, &s_rng);
-            #pragma unroll 1
-            for (int i = 0; i < 400; i++)
-                s_angles[i] = rand_f(&s_rng) * 2.0f * 3.14159265f;
+            // Live RNG state used by the rare diamond-fixup retry loop.
+            // Offset past the 400 angle draws so it doesn't overlap the
+            // per-lane streams.
+            curand_init(reset_seed, env_seed_id, 400ULL, &s_rng);
         }
         __syncthreads();
 

@@ -13,23 +13,12 @@ extern "C" __global__ void step_only_kernel(EnvState* states, const int32_t* act
 extern "C" __global__ void autoreset_obs_kernel(EnvState* states, const int8_t* dones, float* obs, int num_envs, uint64_t reset_seed);
 extern "C" __global__ void worldgen_done_kernel(EnvState* states, const int32_t* done_indices, const int32_t* num_done, int num_envs, uint64_t reset_seed);
 extern "C" __global__ void obs_only_kernel(const EnvState* states, float* obs, int num_envs);
-extern "C" __global__ void transpose_obs_kernel(const float* obs_t, float* obs, int num_envs);
 extern "C" __global__ void get_maps_kernel(const EnvState* states, int8_t* out, int num_envs);
 extern "C" __global__ void sample_prng_kernel(const EnvState* states, float* out, int num_envs, int n_per_env);
 
 #include "craftax.cu"
 
 static_assert(sizeof(EnvState) < 16384, "EnvState too large");
-
-// Compile-time switch: when 1, skip the explicit (OBS_DIM, num_envs) ->
-// (num_envs, OBS_DIM) transpose pass and return obs_t.t() as a
-// non-contiguous view. Validate.py and bench.py work with non-contiguous
-// observations because they only call .reshape() / .cpu() / element
-// access (all of which copy / handle strides automatically). When 0, run
-// the tiled transpose kernel and return a contiguous obs.
-#ifndef CRAFTAX_OBS_RETURN_VIEW
-#define CRAFTAX_OBS_RETURN_VIEW 1
-#endif
 
 // Compile-time switch: when 1, capture the step()'s 3-kernel + cub launch
 // sequence as a CUDA graph and replay it via cudaGraphLaunch. Saves
@@ -52,12 +41,14 @@ static_assert(sizeof(EnvState) < 16384, "EnvState too large");
 class CraftaxEnv {
 public:
     torch::Tensor states;
-    torch::Tensor obs_t;      // (OBS_DIM, num_envs) — kernels write here.
-    torch::Tensor obs;        // (num_envs, OBS_DIM) — what consumers see.
-                              // When CRAFTAX_OBS_RETURN_VIEW=1, this is a
-                              // non-contiguous .t() view of obs_t.
-                              // Otherwise it's a separate contiguous tensor
-                              // that transpose_obs_kernel copies obs_t into.
+    // (num_envs, OBS_DIM_PADDED) — kernels write here. OBS_DIM_PADDED=1348
+    // is OBS_DIM rounded up to a multiple of 4 so each env's row starts
+    // at a 16-byte boundary. Enables float4 STG.E.128 stores in the
+    // build_observation_tile_v4 grid phase. Public 'obs' is a slice.
+    torch::Tensor obs_storage;
+    torch::Tensor obs;        // (num_envs, OBS_DIM) — sliced view consumers see.
+                              // Shares storage with obs_storage; the 3
+                              // padding floats per env are invisible.
     torch::Tensor rewards;
     torch::Tensor dones;
     // Compaction buffers for the split-kernel autoreset path:
@@ -159,13 +150,11 @@ public:
 
         int state_bytes = sizeof(EnvState) * num_envs;
         states = torch::zeros({state_bytes}, opts_byte);
-        obs_t = torch::zeros({OBS_DIM, num_envs}, opts_f32);
-#if CRAFTAX_OBS_RETURN_VIEW
-        // Non-owning .t() view; shares storage with obs_t, no extra alloc.
-        obs = obs_t.t();
-#else
-        obs = torch::zeros({num_envs, OBS_DIM}, opts_f32);
-#endif
+        // Padded storage so each env's obs row is 16-byte aligned for
+        // float4 stores. Public 'obs' is a slice of the first OBS_DIM
+        // columns; padding floats are invisible to consumers.
+        obs_storage = torch::zeros({num_envs, OBS_DIM_PADDED}, opts_f32);
+        obs = obs_storage.slice(/*dim=*/1, /*start=*/0, /*end=*/OBS_DIM);
         rewards = torch::zeros({num_envs}, opts_f32);
         dones = torch::zeros({num_envs}, opts_i8);
         done_indices = torch::zeros({num_envs}, opts_i32);
@@ -210,31 +199,28 @@ public:
 #endif
     }
 
-    void maybe_launch_transpose(cudaStream_t stream) {
-#if !CRAFTAX_OBS_RETURN_VIEW
-        // 32x32 tiles; ceil-div over (num_envs, OBS_DIM).
-        const int TILE = 32;
-        dim3 block_dim(TILE, TILE);
-        dim3 grid_dim((num_envs + TILE - 1) / TILE,
-                      (OBS_DIM   + TILE - 1) / TILE);
-        transpose_obs_kernel<<<grid_dim, block_dim, 0, stream>>>(
-            obs_t.data_ptr<float>(),
-            obs.data_ptr<float>(),
-            num_envs
-        );
-#endif
-    }
+    // Reset/autoreset launch shape: warp-per-env block. One block has
+    // RESET_BLOCK_THREADS threads = RESET_WARPS_PER_BLOCK warps; each
+    // warp builds one env's obs cooperatively. Shared memory: 63 cells
+    // * 2 bytes * RESET_WARPS_PER_BLOCK warps.
+    static constexpr int RESET_BLOCK_THREADS = 256;
+    static constexpr int RESET_WARPS_PER_BLOCK = RESET_BLOCK_THREADS / 32;
+    static constexpr int RESET_SHMEM_BYTES = 63 * sizeof(CellInfo) * RESET_WARPS_PER_BLOCK;
+
+    // obs-only launch shape: block-per-env, one warp per block. 1323
+    // grid features + 22 tail features = 1345; the 32-thread tile
+    // covers them with float4 grid stores + scalar tail.
+    static constexpr int OBS_TILE_THREADS = 32;
+    static constexpr int OBS_TILE_SHMEM = 63 * sizeof(CellInfo);
 
     torch::Tensor reset() {
         cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-        int block = 256;
-        int grid = (num_envs + block - 1) / block;
-        reset_kernel<<<grid, block, 0, stream>>>(
+        int reset_grid = (num_envs + RESET_WARPS_PER_BLOCK - 1) / RESET_WARPS_PER_BLOCK;
+        reset_kernel<<<reset_grid, RESET_BLOCK_THREADS, RESET_SHMEM_BYTES, stream>>>(
             (EnvState*)states.data_ptr(),
-            obs_t.data_ptr<float>(),
+            obs_storage.data_ptr<float>(),
             num_envs, seed
         );
-        maybe_launch_transpose(stream);
         step_count = 0;
         return obs;
     }
@@ -248,8 +234,8 @@ public:
                               uint64_t reset_seed) {
         int block = 64;
         int grid = (num_envs + block - 1) / block;
-        int obs_block = 32;
-        int obs_grid = (num_envs + obs_block - 1) / obs_block;
+        // obs-only: block-per-env, 1 warp/block, with cell-info shmem.
+        int obs_grid = num_envs;
 
         step_only_kernel<<<grid, block, 0, stream>>>(
             (EnvState*)states.data_ptr(),
@@ -274,12 +260,11 @@ public:
             num_done.data_ptr<int32_t>(),
             num_envs, reset_seed
         );
-        obs_only_kernel<<<obs_grid, obs_block, 0, stream>>>(
+        obs_only_kernel<<<obs_grid, OBS_TILE_THREADS, OBS_TILE_SHMEM, stream>>>(
             (EnvState*)states.data_ptr(),
-            obs_t.data_ptr<float>(),
+            obs_storage.data_ptr<float>(),
             num_envs
         );
-        maybe_launch_transpose(stream);
     }
 
 #if CRAFTAX_STEP_USE_GRAPH
@@ -467,12 +452,11 @@ public:
             step_kernel<<<grid, block, 0, user_stream>>>(
                 (EnvState*)states.data_ptr(),
                 actions.data_ptr<int32_t>(),
-                obs_t.data_ptr<float>(),
+                obs_storage.data_ptr<float>(),
                 rewards.data_ptr<float>(),
                 dones.data_ptr<int8_t>(),
                 num_envs, reset_seed
             );
-            maybe_launch_transpose(user_stream);
         }
         return {obs, rewards, dones};
     }

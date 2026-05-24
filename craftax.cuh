@@ -22,6 +22,10 @@
 #define NUM_ACTIONS 17
 #define NUM_BLOCK_TYPES 17
 #define OBS_DIM 1345
+// Padded per-env stride for the obs buffer: 1348 = ceil(1345/4)*4 floats.
+// Enables float4 stores aligned to 16 bytes per env. The 3 padding floats
+// per env are invisible to consumers (the public obs is a sliced view).
+#define OBS_DIM_PADDED 1348
 #define OBS_MAP_ROWS 7
 #define OBS_MAP_COLS 9
 #define OBS_MAP_CHANNELS 21  // 17 block types + 4 mob types

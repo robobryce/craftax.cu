@@ -586,32 +586,244 @@ __device__ void update_intrinsics(EnvState& s, int action) {
     if (s.recover < -15.0f) { s.health--; s.recover = 0; }
 }
 
-// Strided observation writer: writes OBS_DIM floats with the given stride
-// between successive feature indices. stride=1 = original AoS layout
-// (obs[idx*OBS_DIM + feature]); stride=num_envs = transposed layout
-// (obs[feature*num_envs + idx]).
+// ============================================================
+// Worker-3 brief-3: warp-/tile-per-env build_observation that writes
+// to non-transposed (num_envs, OBS_DIM_PADDED) directly. 32 lanes (or
+// TILE_SIZE threads) cooperate on one env's 1345-float row with
+// coalesced stride-32 (or stride-TILE_SIZE) writes — 1 cacheline per
+// iteration. Eliminates the transpose pass entirely.
 //
-// Uses __stwt() (write-through, no L1 caching) for the transposed layout
-// since each obs entry is written once and not re-read by this kernel —
-// caching would only pollute L1 with data we don't reuse.
-template<int STRIDE_IS_ONE>
-__device__ __forceinline__ void build_observation_strided(
-    const EnvState& s, float* obs, int stride
+// Cell-info shmem cache: 63 cells × 2 bytes per warp/tile (block).
+// computed once cooperatively, then reused 21x for the 21 channels per
+// cell. Saves: 21x map_get + mob-array scans per cell.
+//
+// Float4 STG.E.128 store path on the grid phase (1280/1323 features
+// covered): 4x fewer store instructions for the same data volume.
+// ============================================================
+#define OBS_GRID_FLOATS (OBS_MAP_ROWS * OBS_MAP_COLS * OBS_MAP_CHANNELS)  // 1323
+#define OBS_INV_OFF     OBS_GRID_FLOATS                                  // 1323
+#define OBS_INTR_OFF    (OBS_INV_OFF + NUM_INVENTORY)                    // 1335
+#define OBS_DIR_OFF     (OBS_INTR_OFF + 4)                               // 1339
+#define OBS_LIGHT_OFF   (OBS_DIR_OFF + 4)                                // 1343
+#define OBS_SLEEP_OFF   (OBS_LIGHT_OFF + 1)                              // 1344
+
+// Cell info: per-cell block-type and mob mask. Computed once per cell
+// cooperatively (63 cells, 32 lanes), then reused 21x across the
+// channel loop. 63 cells * 2 bytes = 126 bytes per warp/tile.
+struct CellInfo {
+    uint8_t blk;       // 0..16, or BLK_OUT_OF_BOUNDS for off-map cells
+    uint8_t mob_mask;  // bit0=zombie, bit1=cow, bit2=skel, bit3=arrow
+};
+
+// Multi-warp variant: TILE_SIZE threads cooperate per env (TILE_SIZE in
+// {32, 64, 128, ...}). The 63 cells are split across all threads in the
+// tile. tid is the thread's index within the tile (0..TILE_SIZE-1).
+__device__ __forceinline__ void compute_cell_infos_tile(
+    const EnvState& s, CellInfo* cells, int tid, int tile_size
 ) {
+    int pr = s.player_r;
+    int pc = s.player_c;
+    #pragma unroll 1
+    for (int cell = tid; cell < 63; cell += tile_size) {
+        int dr_off = cell / OBS_MAP_COLS;          // 0..6
+        int dc_off = cell - dr_off * OBS_MAP_COLS; // 0..8
+        int r = pr + dr_off - 3;
+        int c = pc + dc_off - 4;
+        bool inb = in_bounds(r, c);
+        uint8_t blk = inb ? (uint8_t)map_get(s, r, c) : (uint8_t)BLK_OUT_OF_BOUNDS;
+        uint8_t mob = 0;
+        if (inb) {
+            #pragma unroll
+            for (int j = 0; j < MAX_ZOMBIES; j++)
+                if (s.zombie_mask[j] && s.zombie_r[j] == r && s.zombie_c[j] == c) mob |= 1;
+            #pragma unroll
+            for (int j = 0; j < MAX_COWS; j++)
+                if (s.cow_mask[j] && s.cow_r[j] == r && s.cow_c[j] == c) mob |= 2;
+            #pragma unroll
+            for (int j = 0; j < MAX_SKELETONS; j++)
+                if (s.skel_mask[j] && s.skel_r[j] == r && s.skel_c[j] == c) mob |= 4;
+            #pragma unroll
+            for (int j = 0; j < MAX_ARROWS; j++)
+                if (s.arrow_mask[j] && s.arrow_r[j] == r && s.arrow_c[j] == c) mob |= 8;
+        }
+        cells[cell].blk = blk;
+        cells[cell].mob_mask = mob;
+    }
+}
+
+// Compute the value of obs[i] given a precomputed cell-info cache.
+__device__ __forceinline__ float build_observation_value_cached(
+    const EnvState& s, const CellInfo* cells, int i
+) {
+    if (i < OBS_GRID_FLOATS) {
+        // Grid: 21 channels per cell, 63 cells total
+        int cell = i / OBS_MAP_CHANNELS;          // 0..62
+        int ch   = i - cell * OBS_MAP_CHANNELS;   // 0..20
+        CellInfo info = cells[cell];
+        if (ch < NUM_BLOCK_TYPES) {
+            return (info.blk == (uint8_t)ch) ? 1.0f : 0.0f;
+        } else {
+            int mob_ch = ch - NUM_BLOCK_TYPES;  // 0=z, 1=c, 2=s, 3=a
+            return ((info.mob_mask >> mob_ch) & 1u) ? 1.0f : 0.0f;
+        }
+    } else if (i < OBS_INTR_OFF) {
+        return (float)s.inv[i - OBS_INV_OFF] / 10.0f;
+    } else if (i < OBS_DIR_OFF) {
+        int t = i - OBS_INTR_OFF;
+        int8_t v;
+        if (t == 0) v = s.health;
+        else if (t == 1) v = s.food;
+        else if (t == 2) v = s.drink;
+        else v = s.energy;
+        return (float)v / 10.0f;
+    } else if (i < OBS_LIGHT_OFF) {
+        int d = i - OBS_DIR_OFF + 1;  // 1..4
+        return (s.player_dir == d) ? 1.0f : 0.0f;
+    } else if (i == OBS_LIGHT_OFF) {
+        return s.light_level;
+    } else /* i == OBS_SLEEP_OFF */ {
+        return s.is_sleeping ? 1.0f : 0.0f;
+    }
+}
+
+// Specialized grid-feature writer: writes obs[0..OBS_GRID_FLOATS) (1323
+// features = 63 cells * 21 channels). All branches are simpler than the
+// generic build_observation_value_cached path: no need to test for
+// inventory / intrinsics / direction / light / sleep tail features.
+__device__ __forceinline__ float grid_feature_value(
+    const CellInfo* cells, int i
+) {
+    int cell = i / OBS_MAP_CHANNELS;          // 0..62
+    int ch   = i - cell * OBS_MAP_CHANNELS;   // 0..20
+    CellInfo info = cells[cell];
+    if (ch < NUM_BLOCK_TYPES) {
+        return (info.blk == (uint8_t)ch) ? 1.0f : 0.0f;
+    } else {
+        int mob_ch = ch - NUM_BLOCK_TYPES;  // 0=z, 1=c, 2=s, 3=a
+        return ((info.mob_mask >> mob_ch) & 1u) ? 1.0f : 0.0f;
+    }
+}
+
+// Specialized tail-feature writer: writes the 22 features at offsets
+// 1323..1344 (inventory, intrinsics, direction, light, sleep).
+__device__ __forceinline__ float tail_feature_value(
+    const EnvState& s, int i
+) {
+    if (i < OBS_INTR_OFF) {
+        return (float)s.inv[i - OBS_INV_OFF] / 10.0f;
+    } else if (i < OBS_DIR_OFF) {
+        int t = i - OBS_INTR_OFF;
+        int8_t v;
+        if (t == 0) v = s.health;
+        else if (t == 1) v = s.food;
+        else if (t == 2) v = s.drink;
+        else v = s.energy;
+        return (float)v / 10.0f;
+    } else if (i < OBS_LIGHT_OFF) {
+        int d = i - OBS_DIR_OFF + 1;  // 1..4
+        return (s.player_dir == d) ? 1.0f : 0.0f;
+    } else if (i == OBS_LIGHT_OFF) {
+        return s.light_level;
+    } else /* i == OBS_SLEEP_OFF */ {
+        return s.is_sleeping ? 1.0f : 0.0f;
+    }
+}
+
+// Vectorized warp-per-env obs writer: 32 lanes cooperate on one env.
+// Used in multi-warp blocks (reset/autoreset) where each warp builds
+// a distinct env. Uses __syncwarp() rather than __syncthreads() since
+// warps in the same block run independent envs.
+//
+// Float4 STG.E.128 grid phase: 10 vec4 iters cover features [0..1280),
+// then a scalar stride-32 tail loop covers [1280..1345) (65 features /
+// 32 lanes = 3 partial iters).
+__device__ __forceinline__ void build_observation_warp_v4(
+    const EnvState& s, float* obs, CellInfo* cells, int lane
+) {
+    // Cooperatively compute 63-cell info into per-warp shmem.
+    compute_cell_infos_tile(s, cells, lane, 32);
+    __syncwarp();
+
+    // Grid phase: float4 stores covering features [0..VEC_FULL_END).
+    //   VEC_STRIDE = 32 * 4 = 128 features per iter
+    //   VEC_FULL_ITERS = 1323 / 128 = 10
+    //   VEC_FULL_END = 10 * 128 = 1280
+    constexpr int VEC_STRIDE = 32 * 4;
+    constexpr int VEC_FULL_ITERS = OBS_GRID_FLOATS / VEC_STRIDE;
+    constexpr int VEC_FULL_END = VEC_FULL_ITERS * VEC_STRIDE;
+
+    float4* obs_v4 = (float4*)obs;
+    #pragma unroll 1
+    for (int iter = 0; iter < VEC_FULL_ITERS; iter++) {
+        int base = iter * VEC_STRIDE + lane * 4;
+        float4 v;
+        v.x = grid_feature_value(cells, base + 0);
+        v.y = grid_feature_value(cells, base + 1);
+        v.z = grid_feature_value(cells, base + 2);
+        v.w = grid_feature_value(cells, base + 3);
+        __stwt(obs_v4 + iter * 32 + lane, v);
+    }
+
+    // Scalar tail covering [VEC_FULL_END, OBS_DIM):
+    //   - Grid tail: [1280, 1323) — 43 features
+    //   - Tail features: [1323, 1345) — 22 features
+    // Total 65 features, 65/32 = 3 partial iterations.
+    constexpr int FULL_TAIL = OBS_DIM - VEC_FULL_END;
+    #pragma unroll 1
+    for (int t = lane; t < FULL_TAIL; t += 32) {
+        int i = VEC_FULL_END + t;
+        __stwt(obs + i, build_observation_value_cached(s, cells, i));
+    }
+}
+
+// Vectorized tile-per-env obs writer: each thread computes 4 features per
+// iteration and stores them with a single 128-bit store (float4). Used
+// for block-per-env launches: 1 env per block of TILE_SIZE threads.
+// Synchronizes via __syncthreads since tile spans whole block.
+template<int TILE_SIZE>
+__device__ __forceinline__ void build_observation_tile_v4(
+    const EnvState& s, float* obs, CellInfo* cells, int tid
+) {
+    compute_cell_infos_tile(s, cells, tid, TILE_SIZE);
+    __syncthreads();
+
+    // Grid phase using float4 stores. Each thread writes 4 contiguous
+    // grid features per iteration: obs[iter*TILE_SIZE*4 + tid*4 + k]
+    // for k in 0..3.
+    constexpr int VEC_STRIDE = TILE_SIZE * 4;
+    constexpr int VEC_FULL_ITERS = OBS_GRID_FLOATS / VEC_STRIDE;
+    constexpr int VEC_FULL_END = VEC_FULL_ITERS * VEC_STRIDE;
+
+    float4* obs_v4 = (float4*)obs;
+    #pragma unroll 1
+    for (int iter = 0; iter < VEC_FULL_ITERS; iter++) {
+        int base = iter * VEC_STRIDE + tid * 4;
+        float4 v;
+        v.x = grid_feature_value(cells, base + 0);
+        v.y = grid_feature_value(cells, base + 1);
+        v.z = grid_feature_value(cells, base + 2);
+        v.w = grid_feature_value(cells, base + 3);
+        __stwt(obs_v4 + iter * TILE_SIZE + tid, v);
+    }
+
+    // Scalar tail covering [VEC_FULL_END, OBS_DIM).
+    constexpr int FULL_TAIL = OBS_DIM - VEC_FULL_END;
+    #pragma unroll 1
+    for (int t = tid; t < FULL_TAIL; t += TILE_SIZE) {
+        int i = VEC_FULL_END + t;
+        __stwt(obs + i, build_observation_value_cached(s, cells, i));
+    }
+}
+
+// Single-thread serial build_observation. Used by the legacy step_kernel
+// fallback (bench compat) where one thread builds an entire env's obs.
+// Writes to the (num_envs, OBS_DIM_PADDED) layout (per-env row).
+__device__ __forceinline__ void build_observation(const EnvState& s, float* obs) {
     int pr = s.player_r, pc = s.player_c;
     int obs_idx = 0;
-    auto W = [&](float v) {
-        if (STRIDE_IS_ONE) {
-            obs[obs_idx++] = v;
-        } else {
-            __stwt(obs + obs_idx * stride, v);
-            obs_idx++;
-        }
-    };
+    auto W = [&](float v) { obs[obs_idx++] = v; };
 
-    // Prefetch mob arrays into registers. Each thread re-reads the same
-    // s.* fields 63 times in the cell loop below; hoisting to registers
-    // avoids 63x mob-array re-fetches from local/shared/global memory.
+    // Prefetch mob arrays into registers.
     int16_t z_r[MAX_ZOMBIES], z_c[MAX_ZOMBIES];
     bool z_m[MAX_ZOMBIES];
     #pragma unroll
@@ -690,61 +902,36 @@ __device__ __forceinline__ void build_observation_strided(
     W(s.is_sleeping ? 1.0f : 0.0f);
 }
 
-__device__ __forceinline__ void build_observation(const EnvState& s, float* obs) {
-    build_observation_strided<1>(s, obs, 1);
-}
-
-// Writes obs in transposed (OBS_DIM, num_envs) layout: feature i for env idx
-// goes to obs_t[i * num_envs + idx]. Adjacent threads in a warp write
-// adjacent floats so stores coalesce.
-__device__ __forceinline__ void build_observation_transposed(
-    const EnvState& s, float* obs_t_base_for_env, int num_envs
-) {
-    build_observation_strided<0>(s, obs_t_base_for_env, num_envs);
-}
-
 // ============================================================
 // Main Kernels
 // ============================================================
-extern "C" __global__ void reset_kernel(EnvState* states, float* obs, int num_envs, uint64_t seed) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= num_envs) return;
-
-    generate_world(states[idx], seed, idx);
-    // Write directly into transposed layout for coalesced stores.
-    // 'obs' here is the (OBS_DIM, num_envs) scratch buffer.
-    build_observation_transposed(states[idx], obs + idx, num_envs);
-}
-
-// Tiled transpose: obs_t (OBS_DIM, num_envs) -> obs (num_envs, OBS_DIM).
-// 32x32 shared-memory tile + +1 padding to avoid bank conflicts on the
-// transposed read. Both reads and writes are coalesced.
-#define TRANSPOSE_TILE 32
-extern "C" __global__ void transpose_obs_kernel(
-    const float* __restrict__ obs_t, float* __restrict__ obs, int num_envs
+// Reset kernel: warp-per-env. Each warp generates one env's world (lane 0
+// runs serial generate_world, other lanes idle), then 32 lanes cooperate
+// on the 1345-float obs build with float4 stores. Block shape: 256
+// threads = 8 warps/block; 8 envs per block. Each warp uses its own
+// 126-byte slot in shared memory for the 63-cell info cache.
+extern "C" __global__ void reset_kernel(
+    EnvState* states, float* obs, int num_envs, uint64_t seed
 ) {
-    __shared__ float tile[TRANSPOSE_TILE][TRANSPOSE_TILE + 1];
+    constexpr int CELLS_PER_WARP = 63;
+    extern __shared__ CellInfo s_reset_cells[];
 
-    // Source coordinates: (feature_row, env_col) in (OBS_DIM, num_envs)
-    int feat_block = blockIdx.y * TRANSPOSE_TILE;
-    int env_block  = blockIdx.x * TRANSPOSE_TILE;
-    int tx = threadIdx.x;
-    int ty = threadIdx.y;
+    int warps_per_block = blockDim.x >> 5;
+    int warp_in_block   = threadIdx.x >> 5;
+    int lane            = threadIdx.x & 31;
+    int env_idx         = blockIdx.x * warps_per_block + warp_in_block;
+    if (env_idx >= num_envs) return;
 
-    int feat_in = feat_block + ty;
-    int env_in  = env_block + tx;
-    if (feat_in < OBS_DIM && env_in < num_envs) {
-        tile[ty][tx] = obs_t[feat_in * num_envs + env_in];
+    if (lane == 0) {
+        generate_world(states[env_idx], seed, env_idx);
     }
+    __syncwarp();
 
-    __syncthreads();
-
-    // Destination coordinates: (env_row, feat_col) in (num_envs, OBS_DIM)
-    int env_out  = env_block + ty;
-    int feat_out = feat_block + tx;
-    if (env_out < num_envs && feat_out < OBS_DIM) {
-        obs[env_out * OBS_DIM + feat_out] = tile[tx][ty];
-    }
+    CellInfo* cells = s_reset_cells + (size_t)warp_in_block * CELLS_PER_WARP;
+    // 'obs' here is the (num_envs, OBS_DIM_PADDED) buffer. Each warp
+    // writes one env's 1345 floats with float4 stores.
+    build_observation_warp_v4(states[env_idx],
+        obs + (size_t)env_idx * OBS_DIM_PADDED, cells, lane);
 }
 
 // Step kernel: game logic only, marks dones but does NOT auto-reset
@@ -1050,45 +1237,61 @@ extern "C" __global__ void worldgen_done_kernel(
 }
 
 // Auto-reset kernel: only runs on done envs, then builds obs for ALL envs.
-// Writes obs in transposed (OBS_DIM, num_envs) layout so stores coalesce
-// across the warp; a follow-up tiled transpose pass produces the
-// (num_envs, OBS_DIM) layout consumers expect.
-//
-// __launch_bounds__(32, 32) tells the compiler we'll launch with at most
-// 32 threads/block and we want at least 32 blocks/SM resident. With 32
-// reg/thread on H100 (64K regs/SM), 32 blocks * 32 threads = 1024 threads
-// per SM is feasible (~50% theoretical occupancy out of max 2048). The
-// compiler can therefore avoid aggressive register expansion.
-extern "C" __global__ __launch_bounds__(32, 32)
+// Warp-per-env: each warp serial-generates done envs (lane 0 runs
+// generate_world; other lanes idle ~0.5% of envs) then 32 lanes
+// cooperate on the obs build with float4 stores. Block shape: 256
+// threads = 8 warps/block, 8 envs/block.
+extern "C" __global__
 void autoreset_obs_kernel(
     EnvState* states, const int8_t* dones,
     float* obs, int num_envs, uint64_t reset_seed
 ) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= num_envs) return;
+    constexpr int CELLS_PER_WARP = 63;
+    extern __shared__ CellInfo s_ar_cells[];
 
-    if (dones[idx]) {
-        generate_world(states[idx], reset_seed, idx + num_envs);
+    int warps_per_block = blockDim.x >> 5;
+    int warp_in_block   = threadIdx.x >> 5;
+    int lane            = threadIdx.x & 31;
+    int env_idx         = blockIdx.x * warps_per_block + warp_in_block;
+    if (env_idx >= num_envs) return;
+
+    if (lane == 0 && dones[env_idx]) {
+        generate_world(states[env_idx], reset_seed, env_idx + num_envs);
     }
-    // 'obs' here is the (OBS_DIM, num_envs) scratch buffer.
-    build_observation_transposed(states[idx], obs + idx, num_envs);
+    __syncwarp();
+
+    CellInfo* cells = s_ar_cells + (size_t)warp_in_block * CELLS_PER_WARP;
+    // 'obs' here is the (num_envs, OBS_DIM_PADDED) buffer.
+    build_observation_warp_v4(states[env_idx],
+        obs + (size_t)env_idx * OBS_DIM_PADDED, cells, lane);
 }
 
 // Obs-only kernel: builds observation for every env. Uniform work across
-// threads — no warp divergence from the worldgen path. The states[] entries
-// for done envs were already overwritten by worldgen_done_kernel before
-// this kernel starts (kernel ordering is implicit via the default stream).
-// Writes obs in transposed (OBS_DIM, num_envs) layout for coalesced stores;
-// a follow-up tiled transpose pass produces the (num_envs, OBS_DIM) layout
-// consumers expect.
+// threads — no warp divergence from the worldgen path. The states[] for
+// done envs were already overwritten by worldgen_done_kernel before this
+// kernel runs.
+//
+// Tile-per-env: 1 env per block, TILE_SIZE=32 threads (1 warp).
+//   - 10 vec4 iters cover [0..1280) features, 65 features in scalar tail.
+//   - Cell-info shmem cache: 63 cells * 2 bytes = 126 bytes per block.
+//   - __syncthreads is cheap (only 32 threads).
+//
+// __launch_bounds__(32, 32): we'll launch with 32 threads/block (1 warp)
+// and want at least 32 blocks/SM resident. Lets nvcc pick a register
+// footprint that won't bottleneck occupancy.
 extern "C" __global__ __launch_bounds__(32, 32)
 void obs_only_kernel(
     const EnvState* __restrict__ states, float* obs, int num_envs
 ) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= num_envs) return;
-    // 'obs' here is the (OBS_DIM, num_envs) scratch buffer.
-    build_observation_transposed(states[idx], obs + idx, num_envs);
+    extern __shared__ CellInfo s_obs_cells[];
+
+    int env_idx = blockIdx.x;
+    if (env_idx >= num_envs) return;
+    int tid = threadIdx.x;
+
+    // 'obs' is (num_envs, OBS_DIM_PADDED) with 16-byte aligned rows.
+    build_observation_tile_v4<32>(states[env_idx],
+        obs + (size_t)env_idx * OBS_DIM_PADDED, s_obs_cells, tid);
 }
 
 // Combined step kernel (for backward compat)
@@ -1140,9 +1343,9 @@ extern "C" __global__ void step_kernel(
     if (done) {
         generate_world(s, reset_seed, idx + num_envs);
     }
-    // 'obs' here is the (OBS_DIM, num_envs) scratch buffer (matches the
-    // layout autoreset_obs_kernel writes when use_split_kernels=true).
-    build_observation_transposed(s, obs + idx, num_envs);
+    // 'obs' here is the (num_envs, OBS_DIM_PADDED) buffer. Each thread
+    // serially writes one env's row.
+    build_observation(s, obs + (size_t)idx * OBS_DIM_PADDED);
 }
 
 // Validation-only kernels. Used by validate.py Phases 6 & 7 to inspect

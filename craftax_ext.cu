@@ -122,7 +122,11 @@ public:
         TORCH_CHECK(actions.dtype() == torch::kInt32, "actions must be int32");
 
         step_count++;
-        int block = 256;
+        // Step kernel block size: 128 (4 warps/block). With
+        // __launch_bounds__(256, 4) the kernel can fit ~16 warps/SM at
+        // 64 reg/thread; at block=128 that's 4 blocks/SM = 16 warps/SM,
+        // matching the launch_bounds target.
+        int block = 128;
         int grid = (num_envs + block - 1) / block;
         // Smaller block for autoreset_obs_kernel: at low num_envs the launch
         // grid is tiny (4 blocks for NE=1024), so smaller blocks expose more
@@ -164,12 +168,15 @@ public:
                 num_done.data_ptr<int32_t>(),
                 (int64_t)num_envs);
             // (3) Cooperative block-per-env worldgen. Grid sized to
-            // num_envs as worst case; the kernel's grid-stride loop
-            // wraps the outer over done envs, so blocks beyond
-            // num_done iterate zero times. Block 256 cooperates over
-            // the 64x64 Perlin sweep (16 cells/thread).
-            // Shmem: 4*100 angles + 1 Philox state ~1.7KB.
-            worldgen_done_kernel<<<num_envs, 256>>>(
+            // a fixed cap that fully populates the SMs; the kernel's
+            // grid-stride loop iterates over the actual num_done envs.
+            // H100 has 132 SMs × 6 blocks/SM (register-limited) ~ 792
+            // resident blocks; launching 1024 is enough headroom while
+            // keeping launch overhead bounded vs the previous num_envs
+            // grid (which scaled launch cost linearly with num_envs but
+            // 99% of blocks early-exited).
+            int wg_grid = num_envs < 1024 ? num_envs : 1024;
+            worldgen_done_kernel<<<wg_grid, 256>>>(
                 (EnvState*)states.data_ptr(),
                 done_indices.data_ptr<int32_t>(),
                 num_done.data_ptr<int32_t>(),

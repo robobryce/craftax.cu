@@ -232,8 +232,13 @@ public:
     void launch_split_kernels(cudaStream_t stream,
                               const int32_t* actions_ptr,
                               uint64_t reset_seed) {
-        int block = 64;
-        int grid = (num_envs + block - 1) / block;
+        // step_only_kernel: warp-per-env (block=32, 1 env/warp). The
+        // 32 lanes cooperatively stage the env's EnvState into shared
+        // memory at kernel entry, lane 0 runs the serial step
+        // computation against the smem copy, then 32 lanes write the
+        // mutated state back. Grid = num_envs.
+        int block = 32;
+        int grid = num_envs;
         // obs-only: block-per-env, 1 warp/block, with cell-info shmem.
         int obs_grid = num_envs;
 
@@ -359,8 +364,9 @@ public:
         so_kernel_args_[3] = &so_arg_dones_;
         so_kernel_args_[4] = &so_arg_num_envs_;
 
-        int so_block = 64;
-        int so_grid = (num_envs + so_block - 1) / so_block;
+        // Match launch_split_kernels: warp-per-env (block=32, grid=num_envs).
+        int so_block = 32;
+        int so_grid = num_envs;
         so_kparams_.func           = (void*)step_only_kernel;
         so_kparams_.gridDim        = dim3(so_grid, 1, 1);
         so_kparams_.blockDim       = dim3(so_block, 1, 1);

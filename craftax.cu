@@ -945,62 +945,115 @@ extern "C" __global__ void reset_kernel(
         obs + (size_t)env_idx * OBS_DIM_PADDED, cells, lane);
 }
 
-// Step kernel: game logic only, marks dones but does NOT auto-reset
-extern "C" __global__ __launch_bounds__(64, 16)
+// Step kernel: game logic only, marks dones but does NOT auto-reset.
+//
+// Layout: warp-per-env (block=32, 1 warp/block, 1 env/warp). 32 lanes
+// cooperatively load the 2288-byte EnvState from gmem into shared memory
+// in 16-byte chunks (143 chunks total — 5 strides at warp-width). After
+// the warp-wide load barrier, lane 0 runs the entire serial step
+// computation against the SMEM copy. The serial logic's many small
+// scalar reads (player_r/c, mob arrays, inventory, achievements, etc.)
+// hit LDS at single-cycle latency rather than L1TEX at the ~22-cycle
+// uncoalesced gmem latency that dominated the prior `block=64` layout
+// (warp lanes each touched a different env's state, defeating
+// coalescing — every per-env scalar fetch was a separate L1 line).
+//
+// Cooperative 16-byte writeback at the end converts the serial mutator
+// stores into a coalesced 32-thread sweep over gmem. Combined effect on
+// step_only_kernel: ~91 percent L1 hit rate becomes irrelevant because
+// almost every state access becomes an LDS, and the per-env serial
+// dependency chain in lane 0 runs at smem latency.
+//
+// Block size (32 threads) was chosen for: (a) one env per warp aligns
+// the serial logic with one warp scheduler unit, (b) at NE=4096 the
+// grid is 4096 blocks vs. the prior 64 — H100 has 132 SMs * 32
+// blocks/SM = 4224 max blocks, so we go from 4 percent of GPU lit up
+// to ~100 percent at NE=4096 (Achieved Occupancy was 2.97 percent
+// pre-change). Shared mem usage 2288 bytes/block; H100 228 KB/SM gives
+// 32 blocks/SM headroom independent of shmem.
+extern "C" __global__ __launch_bounds__(32, 32)
 void step_only_kernel(
     EnvState* states, const int32_t* actions,
     float* rewards, int8_t* dones,
     int num_envs
 ) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= num_envs) return;
+    int env_idx = blockIdx.x;
+    if (env_idx >= num_envs) return;
+    int lane = threadIdx.x;  // 0..31
 
-    EnvState& s = states[idx];
-    int action = actions[idx];
+    // Shared-memory staging buffer for one env's EnvState. The struct
+    // already has __align__(16); the buffer is 16-byte aligned via
+    // alignas(16) so 16-byte LDG/STS instructions fit perfectly.
+    __shared__ alignas(16) uint8_t s_state_buf[sizeof(EnvState)];
 
-    int old_health = s.health;
-    bool old_ach[NUM_ACHIEVEMENTS];
-    for (int i = 0; i < NUM_ACHIEVEMENTS; i++) old_ach[i] = s.achievements[i];
+    constexpr int N16 = sizeof(EnvState) / 16;  // 143 16-byte chunks
+    static_assert(sizeof(EnvState) % 16 == 0,
+                  "EnvState must be 16-byte multiple for vectorized LDG/STS");
 
-    if (s.is_sleeping) action = ACT_NOOP;
+    // Cooperative LDG.128 load: 32 lanes each fetch a uint4 per stride.
+    // 5 strides cover 5*32 = 160 chunks (>= 143). Lanes >= 143 in the
+    // last stride are predicated off.
+    const uint4* g_state_u4 = reinterpret_cast<const uint4*>(&states[env_idx]);
+    uint4* s_state_u4 = reinterpret_cast<uint4*>(s_state_buf);
+    #pragma unroll
+    for (int i = lane; i < N16; i += 32) {
+        s_state_u4[i] = g_state_u4[i];
+    }
+    __syncwarp();
 
-    // Hoist s.rng into a register-resident local so per-call read-modify-
-    // write traffic to global memory disappears. xorshift64* updates are
-    // 3 XOR-shifts + 1 mul on a single uint64_t — keeping it in a register
-    // saves one global LD+ST pair on every rand_f / rand_int (currently
-    // 5-15 calls per step depending on action and mob configuration).
-    uint64_t local_rng = s.rng;
+    EnvState& s = *reinterpret_cast<EnvState*>(s_state_buf);
 
-    do_crafting(s, action);
-    if (action == ACT_DO) do_action(s, &local_rng);
-    if (action >= ACT_PLACE_STONE && action <= ACT_PLACE_PLANT) place_block(s, action);
-    move_player(s, action);
-    update_mobs(s, &local_rng);
-    spawn_mobs(s, &local_rng);
-    update_plants(s);
-    update_intrinsics(s, actions[idx]);
+    if (lane == 0) {
+        int action = actions[env_idx];
 
-    // Persist rng state back to global EnvState for subsequent steps.
-    s.rng = local_rng;
+        int old_health = s.health;
+        bool old_ach[NUM_ACHIEVEMENTS];
+        for (int i = 0; i < NUM_ACHIEVEMENTS; i++) old_ach[i] = s.achievements[i];
 
-    for (int i = 0; i < NUM_INVENTORY; i++)
-        s.inv[i] = clamp_i(s.inv[i], 0, 9);
+        if (s.is_sleeping) action = ACT_NOOP;
 
-    s.timestep++;
-    float t_frac = fmodf((float)s.timestep / (float)DAY_LENGTH, 1.0f) + 0.3f;
-    float cos_val = __cosf(3.14159265f * t_frac);
-    s.light_level = 1.0f - fabsf(cos_val * cos_val * cos_val);
+        // Hoist s.rng into a register-resident local so per-call read-
+        // modify-write traffic to shared memory disappears.
+        uint64_t local_rng = s.rng;
 
-    float ach_reward = 0;
-    for (int i = 0; i < NUM_ACHIEVEMENTS; i++)
-        ach_reward += (float)(s.achievements[i] && !old_ach[i]);
-    float health_reward = (float)(s.health - old_health) * 0.1f;
-    rewards[idx] = ach_reward + health_reward;
+        do_crafting(s, action);
+        if (action == ACT_DO) do_action(s, &local_rng);
+        if (action >= ACT_PLACE_STONE && action <= ACT_PLACE_PLANT) place_block(s, action);
+        move_player(s, action);
+        update_mobs(s, &local_rng);
+        spawn_mobs(s, &local_rng);
+        update_plants(s);
+        update_intrinsics(s, actions[env_idx]);
 
-    bool done = (s.timestep >= MAX_TIMESTEPS) || (s.health <= 0);
-    if (in_bounds(s.player_r, s.player_c) && map_get(s, s.player_r, s.player_c) == BLK_LAVA)
-        done = true;
-    dones[idx] = done ? 1 : 0;
+        s.rng = local_rng;
+
+        for (int i = 0; i < NUM_INVENTORY; i++)
+            s.inv[i] = clamp_i(s.inv[i], 0, 9);
+
+        s.timestep++;
+        float t_frac = fmodf((float)s.timestep / (float)DAY_LENGTH, 1.0f) + 0.3f;
+        float cos_val = __cosf(3.14159265f * t_frac);
+        s.light_level = 1.0f - fabsf(cos_val * cos_val * cos_val);
+
+        float ach_reward = 0;
+        for (int i = 0; i < NUM_ACHIEVEMENTS; i++)
+            ach_reward += (float)(s.achievements[i] && !old_ach[i]);
+        float health_reward = (float)(s.health - old_health) * 0.1f;
+        rewards[env_idx] = ach_reward + health_reward;
+
+        bool done = (s.timestep >= MAX_TIMESTEPS) || (s.health <= 0);
+        if (in_bounds(s.player_r, s.player_c) && map_get(s, s.player_r, s.player_c) == BLK_LAVA)
+            done = true;
+        dones[env_idx] = done ? 1 : 0;
+    }
+
+    // Cooperative writeback: 32 lanes, 16-byte stores back to gmem.
+    __syncwarp();
+    uint4* g_state_w = reinterpret_cast<uint4*>(&states[env_idx]);
+    #pragma unroll
+    for (int i = lane; i < N16; i += 32) {
+        g_state_w[i] = s_state_u4[i];
+    }
 }
 
 // Wang-hash: deterministic 32-bit -> 32-bit hash. Underlies wang_uniform

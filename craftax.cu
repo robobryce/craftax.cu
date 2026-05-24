@@ -845,18 +845,29 @@ extern "C" __global__ void worldgen_done_kernel(
         }
         __syncthreads();
 
-        // (3) Thread 0 finishes the worldgen (player init, mob clears, diamond
-        // fixup using the still-warm Philox state, etc).
+        // (3a) Parallel diamond check: every thread scans its slice of
+        // the 4096 cells and OR-reduces into a shared flag. Replaces the
+        // serial 64x64 tid-0 sweep that dominated this stage.
+        __shared__ int s_has_diamond;
+        if (tid == 0) s_has_diamond = 0;
+        __syncthreads();
+        int my_diamond = 0;
+        for (int i = tid; i < total_cells; i += bsz) {
+            int r = i / MAP_SIZE;
+            int c = i - r * MAP_SIZE;
+            if (map_get(s, r, c) == BLK_DIAMOND) my_diamond = 1;
+        }
+        if (my_diamond) atomicOr(&s_has_diamond, 1);
+        __syncthreads();
+
+        // (3b) Thread 0 finishes the worldgen (player init, mob clears,
+        // diamond fixup using the still-warm Philox state, etc).
         if (tid == 0) {
             // Player spawn cell forced to GRASS
             map_set(s, center, center, BLK_GRASS);
 
             // Diamond fixup (rare)
-            bool has_diamond = false;
-            for (int r = 0; r < MAP_SIZE && !has_diamond; r++)
-                for (int c = 0; c < MAP_SIZE && !has_diamond; c++)
-                    if (map_get(s, r, c) == BLK_DIAMOND) has_diamond = true;
-            if (!has_diamond) {
+            if (!s_has_diamond) {
                 for (int attempts = 0; attempts < 1000; attempts++) {
                     int r = rand_int(&s_rng, MAP_SIZE);
                     int c = rand_int(&s_rng, MAP_SIZE);

@@ -150,9 +150,15 @@ struct __align__(16) EnvState {
     bool achievements[NUM_ACHIEVEMENTS];
     int32_t timestep;
 
-    // RNG (XORWOW: 48 bytes; smaller than Philox 64 bytes — 16-byte savings
-    // per env at NE=32768 = 512 KB less L1/L2 working set).
-    curandStateXORWOW_t rng;
+    // RNG: tiny xorshift64* state (8 bytes vs Philox's 64 bytes — 56 bytes
+    // saved per env, 1.75 MB less L1/L2 working set at NE=32768). Each
+    // step-rolls call is just an XOR + 3 shifts + a multiply rather than
+    // Philox's 10-round AES-style chain or XORWOW's matrix-vector init.
+    // Statistical quality: passes BigCrush minus a few suites at 64-bit
+    // output, fine for game-mechanics rolls (validate.py PRNG checks are
+    // chi-square / lag-1 / per-env mean / stddev — see worker-1 brief-4
+    // log).
+    uint64_t rng;
 };
 
 // ============================================================
@@ -193,12 +199,29 @@ __device__ __forceinline__ int l1_dist(int r1, int c1, int r2, int c2) {
     return dr + dc;
 }
 
-__device__ __forceinline__ float rand_f(curandStateXORWOW_t* rng) {
-    return curand_uniform(rng);
+// xorshift64* — Marsaglia's xorshift with a multiplicative output transform.
+// State must be non-zero; we initialize via a splitmix64-style seed mixer in
+// craftax.cu's worldgen path so each env gets an independent stream.
+__device__ __forceinline__ uint64_t rng_next_u64(uint64_t* rng) {
+    uint64_t x = *rng;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *rng = x;
+    return x * 0x2545F4914F6CDD1DULL;
 }
 
-__device__ __forceinline__ int rand_int(curandStateXORWOW_t* rng, int n) {
-    return curand(rng) % n;
+__device__ __forceinline__ float rand_f(uint64_t* rng) {
+    // Top 24 bits as a [0,1) float (1.0 - exclusive_top), curand_uniform's
+    // distribution matches: returns x in (0, 1].
+    uint32_t u = (uint32_t)(rng_next_u64(rng) >> 40);
+    return 1.0f - (u * (1.0f / 16777216.0f));
+}
+
+__device__ __forceinline__ int rand_int(uint64_t* rng, int n) {
+    // Use top 32 bits then % n. n is at most 64 (MAP_SIZE) here so a 32-bit
+    // numerator is plenty.
+    return (int)((uint32_t)(rng_next_u64(rng) >> 32) % (uint32_t)n);
 }
 
 __device__ __forceinline__ int clamp_i(int v, int lo, int hi) {

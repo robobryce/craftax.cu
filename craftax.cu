@@ -67,8 +67,19 @@ __device__ __forceinline__ float perlin_2d_cs(
 // ============================================================
 // World Generation (Reset)
 // ============================================================
+// splitmix64-style seed mixer: maps (seed, env_id) -> non-zero 64-bit state
+// for the per-env xorshift64* PRNG. xorshift64* requires non-zero state, so
+// we OR in 1 to guarantee that property even on degenerate inputs.
+__device__ __forceinline__ uint64_t rng_seed64(uint64_t seed, uint64_t env_id) {
+    uint64_t z = (seed ^ (env_id * 0x9E3779B97F4A7C15ULL)) + 0x9E3779B97F4A7C15ULL;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    z = z ^ (z >> 31);
+    return z | 1ULL;
+}
+
 __device__ void generate_world(EnvState& s, uint64_t seed, int env_id) {
-    curand_init(seed, env_id, 0, &s.rng);
+    s.rng = rng_seed64(seed, (uint64_t)env_id);
 
     // Clear packed map to all GRASS
     for (int i = 0; i < MAP_SIZE * MAP_PACKED_ROW; i++)
@@ -982,17 +993,23 @@ void step_only_kernel(
     dones[idx] = done ? 1 : 0;
 }
 
-// Wang-hash: deterministic per-cell uniform float in [0,1) given a 32-bit
-// integer seed. Used by the cooperative worldgen path so per-cell ore/tree
-// rolls can be computed in any order (they don't share Philox state).
-__device__ __forceinline__ float wang_uniform(uint32_t key) {
+// Wang-hash: deterministic 32-bit -> 32-bit hash. Underlies wang_uniform
+// and is also used directly when an integer draw is needed.
+__device__ __forceinline__ uint32_t wang_hash_u32(uint32_t key) {
     key = (key ^ 61u) ^ (key >> 16);
     key = key + (key << 3);
     key = key ^ (key >> 4);
     key = key * 0x27d4eb2du;
     key = key ^ (key >> 15);
+    return key;
+}
+
+// Wang-hash: deterministic per-cell uniform float in [0,1) given a 32-bit
+// integer seed. Used by the cooperative worldgen path so per-cell ore/tree
+// rolls can be computed in any order (they don't share Philox state).
+__device__ __forceinline__ float wang_uniform(uint32_t key) {
     // Top 24 bits as a [0,1) float
-    return (key >> 8) * (1.0f / 16777216.0f);
+    return (wang_hash_u32(key) >> 8) * (1.0f / 16777216.0f);
 }
 
 // Worldgen-only kernel: cooperative block-per-env worldgen for done envs.
@@ -1027,7 +1044,6 @@ extern "C" __global__ void worldgen_done_kernel(
     // sweep. Eliminates 8192 global atomicAnd/atomicOr operations per env
     // that dominated the kernel's long-scoreboard stalls.
     __shared__ uint8_t s_map[MAP_SIZE * MAP_SIZE];
-    __shared__ curandStateXORWOW_t s_rng;
 
     // Persistent grid-stride loop: each block iterates over its slice of
     // done envs (with launch grid >= num_done blocks beyond num_done iterate
@@ -1057,13 +1073,6 @@ extern "C" __global__ void worldgen_done_kernel(
             float a = wang_uniform(angle_base * 0x9E3779B9u + (uint32_t)o) * two_pi;
             s_cos[o] = __cosf(a);
             s_sin[o] = __sinf(a);
-        }
-        if (tid == 0) {
-            // Live RNG state used by the rare diamond-fixup retry loop.
-            // Offset past the 400 angle draws so it doesn't overlap any
-            // hypothetical per-lane streams (subsequence numbering kept
-            // for compatibility).
-            curand_init(reset_seed, env_seed_id, 400ULL, &s_rng);
         }
         __syncthreads();
 
@@ -1160,11 +1169,17 @@ extern "C" __global__ void worldgen_done_kernel(
             // Player spawn cell forced to GRASS (in shmem; gets packed below).
             s_map[center * MAP_SIZE + center] = (uint8_t)BLK_GRASS;
 
-            // Diamond fixup (rare)
+            // Diamond fixup (rare). Use Wang hash for the (r,c) probe
+            // sequence — uniform draws are all that's required, and Wang
+            // hash avoids the expensive XORWOW skipahead path entirely.
             if (!s_has_diamond) {
+                uint32_t fb = angle_base ^ 0xC2B2AE3Du;
                 for (int attempts = 0; attempts < 1000; attempts++) {
-                    int r = rand_int(&s_rng, MAP_SIZE);
-                    int c = rand_int(&s_rng, MAP_SIZE);
+                    uint32_t key = fb + (uint32_t)attempts * 0x9E3779B9u;
+                    uint32_t h1 = wang_hash_u32(key);
+                    uint32_t h2 = wang_hash_u32(key ^ 0x6FFFFFFFu);
+                    int r = (int)(h1 & 63);  // MAP_SIZE = 64
+                    int c = (int)(h2 & 63);
                     if (s_map[r * MAP_SIZE + c] == BLK_STONE) {
                         s_map[r * MAP_SIZE + c] = (uint8_t)BLK_DIAMOND;
                         break;
@@ -1172,8 +1187,10 @@ extern "C" __global__ void worldgen_done_kernel(
                 }
             }
 
-            // Persist the env's RNG state for subsequent step calls.
-            s.rng = s_rng;
+            // Persist the env's RNG state for subsequent step calls. The
+            // splitmix64 mixer is a few ALU ops vs curand_init's matrix
+            // multiplies; happens once per env (not per angle/cell).
+            s.rng = rng_seed64(reset_seed, (uint64_t)env_seed_id);
 
             s.player_r = center; s.player_c = center;
             s.player_dir = 4;

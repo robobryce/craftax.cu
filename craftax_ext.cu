@@ -253,7 +253,7 @@ public:
             num_done.data_ptr<int32_t>(),
             (int64_t)num_envs,
             stream);
-        int wg_grid = num_envs < 1024 ? num_envs : 1024;
+        int wg_grid = num_envs < 256 ? num_envs : 256;
         worldgen_done_kernel<<<wg_grid, 256, 0, stream>>>(
             (EnvState*)states.data_ptr(),
             done_indices.data_ptr<int32_t>(),
@@ -337,7 +337,7 @@ public:
         wg_kernel_args_[3] = &wg_arg_num_envs_;
         wg_kernel_args_[4] = &wg_arg_reset_seed_;
 
-        int wg_grid_dim = num_envs < 1024 ? num_envs : 1024;
+        int wg_grid_dim = num_envs < 256 ? num_envs : 256;
         wg_kparams_.func           = (void*)worldgen_done_kernel;
         wg_kparams_.gridDim        = dim3(wg_grid_dim, 1, 1);
         wg_kparams_.blockDim       = dim3(256, 1, 1);

@@ -15,15 +15,25 @@ extern "C" __global__ void sample_prng_kernel(const EnvState* states, float* out
 
 static_assert(sizeof(EnvState) < 16384, "EnvState too large");
 
+// Compile-time switch: when 1, skip the explicit (OBS_DIM, num_envs) ->
+// (num_envs, OBS_DIM) transpose pass and return obs_t.t() as a
+// non-contiguous view. Validate.py and bench.py work with non-contiguous
+// observations because they only call .reshape() / .cpu() / element
+// access (all of which copy / handle strides automatically). When 0, run
+// the tiled transpose kernel and return a contiguous obs.
+#ifndef CRAFTAX_OBS_RETURN_VIEW
+#define CRAFTAX_OBS_RETURN_VIEW 1
+#endif
+
 class CraftaxEnv {
 public:
     torch::Tensor states;
+    torch::Tensor obs_t;      // (OBS_DIM, num_envs) — kernels write here.
     torch::Tensor obs;        // (num_envs, OBS_DIM) — what consumers see.
-    torch::Tensor obs_t;      // (OBS_DIM, num_envs) — transposed scratch
-                              // that autoreset_obs_kernel and reset_kernel
-                              // write into via coalesced stores. A
-                              // follow-up tiled transpose copies it into
-                              // `obs` in the consumer-visible layout.
+                              // When CRAFTAX_OBS_RETURN_VIEW=1, this is a
+                              // non-contiguous .t() view of obs_t.
+                              // Otherwise it's a separate contiguous tensor
+                              // that transpose_obs_kernel copies obs_t into.
     torch::Tensor rewards;
     torch::Tensor dones;
     int num_envs;
@@ -40,13 +50,19 @@ public:
 
         int state_bytes = sizeof(EnvState) * num_envs;
         states = torch::zeros({state_bytes}, opts_byte);
-        obs = torch::zeros({num_envs, OBS_DIM}, opts_f32);
         obs_t = torch::zeros({OBS_DIM, num_envs}, opts_f32);
+#if CRAFTAX_OBS_RETURN_VIEW
+        // Non-owning .t() view; shares storage with obs_t, no extra alloc.
+        obs = obs_t.t();
+#else
+        obs = torch::zeros({num_envs, OBS_DIM}, opts_f32);
+#endif
         rewards = torch::zeros({num_envs}, opts_f32);
         dones = torch::zeros({num_envs}, opts_i8);
     }
 
-    void launch_transpose() {
+    void maybe_launch_transpose() {
+#if !CRAFTAX_OBS_RETURN_VIEW
         // 32x32 tiles; ceil-div over (num_envs, OBS_DIM).
         const int TILE = 32;
         dim3 block_dim(TILE, TILE);
@@ -57,6 +73,7 @@ public:
             obs.data_ptr<float>(),
             num_envs
         );
+#endif
     }
 
     torch::Tensor reset() {
@@ -67,7 +84,7 @@ public:
             obs_t.data_ptr<float>(),
             num_envs, seed
         );
-        launch_transpose();
+        maybe_launch_transpose();
         step_count = 0;
         return obs;
     }
@@ -96,16 +113,19 @@ public:
                 obs_t.data_ptr<float>(),
                 num_envs, reset_seed
             );
-            launch_transpose();
+            maybe_launch_transpose();
         } else {
+            // Legacy fused step_kernel now also writes the (OBS_DIM, num_envs)
+            // transposed layout into obs_t (consistent with the split path).
             step_kernel<<<grid, block>>>(
                 (EnvState*)states.data_ptr(),
                 actions.data_ptr<int32_t>(),
-                obs.data_ptr<float>(),
+                obs_t.data_ptr<float>(),
                 rewards.data_ptr<float>(),
                 dones.data_ptr<int8_t>(),
                 num_envs, reset_seed
             );
+            maybe_launch_transpose();
         }
         return {obs, rewards, dones};
     }

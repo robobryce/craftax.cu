@@ -779,7 +779,9 @@ extern "C" __global__ void step_kernel(
     if (done) {
         generate_world(s, reset_seed, idx + num_envs);
     }
-    build_observation(s, obs + idx * OBS_DIM);
+    // 'obs' here is the (OBS_DIM, num_envs) scratch buffer (matches the
+    // layout autoreset_obs_kernel writes when use_split_kernels=true).
+    build_observation_transposed(s, obs + idx, num_envs);
 }
 
 // Validation-only kernels. Used by validate.py Phases 6 & 7 to inspect

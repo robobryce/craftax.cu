@@ -99,9 +99,9 @@ public:
         // Smaller block for autoreset_obs_kernel: at low num_envs the launch
         // grid is tiny (4 blocks for NE=1024), so smaller blocks expose more
         // parallelism. With transposed coalesced stores, warp-aligned blocks
-        // of 128 keep the same store coalescing properties (32-thread warps
-        // still write 32 contiguous floats) but double the grid count.
-        int obs_block = 128;
+        // of 64 keep the same store coalescing properties (32-thread warps
+        // still write 32 contiguous floats) but quadruple the grid count.
+        int obs_block = 32;
         int obs_grid = (num_envs + obs_block - 1) / obs_block;
         uint64_t reset_seed = seed + step_count * 1000000ULL;
 

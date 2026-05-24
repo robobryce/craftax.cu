@@ -122,11 +122,10 @@ public:
         TORCH_CHECK(actions.dtype() == torch::kInt32, "actions must be int32");
 
         step_count++;
-        // Step kernel block size: 128 (4 warps/block). With
-        // __launch_bounds__(256, 4) the kernel can fit ~16 warps/SM at
-        // 64 reg/thread; at block=128 that's 4 blocks/SM = 16 warps/SM,
-        // matching the launch_bounds target.
-        int block = 128;
+        // Step kernel block size: 64 (2 warps/block). Maximizes grid
+        // count for a given env count under the __launch_bounds__(256, 4)
+        // contract.
+        int block = 64;
         int grid = (num_envs + block - 1) / block;
         // Smaller block for autoreset_obs_kernel: at low num_envs the launch
         // grid is tiny (4 blocks for NE=1024), so smaller blocks expose more

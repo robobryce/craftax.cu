@@ -131,11 +131,23 @@ public:
     uint64_t        wg_arg_reset_seed_ = 0;
     void* wg_kernel_args_[5] = {nullptr};
     cudaKernelNodeParams wg_kparams_{};
-    // Stable internal actions buffer. User's actions are copied here
-    // with a per-step cudaMemcpyAsync (outside the captured graph) so
-    // the kernel's source pointer is the env's lifetime-stable
-    // actions_stable.data_ptr().
-    torch::Tensor actions_stable;
+    // Captured-step kernel node + its parameters. We patch the
+    // `actions` pointer in this node when the user passes a tensor
+    // whose data_ptr differs from what we last captured — which lets
+    // us skip the per-step actions memcpy (~5us/step at NE=4096) for
+    // the bench loop where the same actions tensor is reused.
+    cudaGraphNode_t step_node_ = nullptr;
+    EnvState*       so_arg_states_   = nullptr;
+    const int32_t*  so_arg_actions_  = nullptr;
+    float*          so_arg_rewards_  = nullptr;
+    int8_t*         so_arg_dones_    = nullptr;
+    int             so_arg_num_envs_ = 0;
+    void* so_kernel_args_[5] = {nullptr};
+    cudaKernelNodeParams so_kparams_{};
+    // Cached pointer of the most recent user actions. If the next
+    // step's actions.data_ptr() matches we skip the
+    // ExecKernelNodeSetParams call — bench reuses the same tensor.
+    const int32_t* last_actions_ptr_ = nullptr;
 
     CraftaxEnv(int num_envs_, uint64_t seed_)
         : num_envs(num_envs_), seed(seed_), step_count(0), use_split_kernels(true) {
@@ -158,7 +170,6 @@ public:
         dones = torch::zeros({num_envs}, opts_i8);
         done_indices = torch::zeros({num_envs}, opts_i32);
         num_done = torch::zeros({1}, opts_i32);
-        actions_stable = torch::zeros({num_envs}, opts_i32);
 
         // Pre-query CUB temp storage once. Size depends only on num_items,
         // so it is stable for the env's lifetime.
@@ -278,7 +289,7 @@ public:
     // the captured graph and matching the function symbol; caches that
     // handle so subsequent steps can patch reset_seed without
     // re-walking. Called lazily on the first step() invocation.
-    void build_graph(uint64_t initial_reset_seed) {
+    void build_graph(const int32_t* initial_actions_ptr, uint64_t initial_reset_seed) {
         // Begin capture. ThreadLocal mode keeps the capture local to
         // this host thread — torch's caching allocator can do
         // allocations on side streams in other threads, which would
@@ -288,17 +299,17 @@ public:
             "cudaStreamBeginCapture failed");
 
         launch_split_kernels(graph_stream_,
-                             actions_stable.data_ptr<int32_t>(),
+                             initial_actions_ptr,
                              initial_reset_seed);
 
         CRAFTAX_CHECK_CUDA(
             cudaStreamEndCapture(graph_stream_, &graph_),
             "cudaStreamEndCapture failed");
 
-        // Walk the captured graph to find the worldgen_done_kernel
-        // node. Match by function symbol — DeviceSelect::Flagged
-        // inserts several internal kernel nodes too, so positional
-        // indexing would be brittle.
+        // Walk the captured graph to find the step_only_kernel and
+        // worldgen_done_kernel nodes. Match by function symbol —
+        // DeviceSelect::Flagged inserts internal kernel nodes too,
+        // so positional indexing would be brittle.
         size_t num_nodes = 0;
         CRAFTAX_CHECK_CUDA(
             cudaGraphGetNodes(graph_, nullptr, &num_nodes),
@@ -309,6 +320,7 @@ public:
             "cudaGraphGetNodes(fill) failed");
 
         worldgen_node_ = nullptr;
+        step_node_ = nullptr;
         for (size_t i = 0; i < num_nodes; ++i) {
             cudaGraphNodeType type = cudaGraphNodeTypeEmpty;
             if (cudaGraphNodeGetType(nodes[i], &type) != cudaSuccess) continue;
@@ -317,11 +329,14 @@ public:
             if (cudaGraphKernelNodeGetParams(nodes[i], &params) != cudaSuccess) continue;
             if (params.func == (void*)worldgen_done_kernel) {
                 worldgen_node_ = nodes[i];
-                break;
+            } else if (params.func == (void*)step_only_kernel) {
+                step_node_ = nodes[i];
             }
         }
         TORCH_CHECK(worldgen_node_ != nullptr,
                     "did not find worldgen_done_kernel node in captured graph");
+        TORCH_CHECK(step_node_ != nullptr,
+                    "did not find step_only_kernel node in captured graph");
 
         // Pre-fill the worldgen kernel-node params we'll patch every
         // step. Pointer-args are stable for the env's lifetime; only
@@ -345,6 +360,31 @@ public:
         wg_kparams_.kernelParams   = wg_kernel_args_;
         wg_kparams_.extra          = nullptr;
 
+        // Pre-fill the step_only kernel-node params we'll patch when
+        // the user passes an actions tensor with a different data_ptr.
+        // signature: step_only_kernel(states, actions, rewards, dones, num_envs)
+        so_arg_states_   = (EnvState*)states.data_ptr();
+        so_arg_actions_  = initial_actions_ptr;
+        so_arg_rewards_  = rewards.data_ptr<float>();
+        so_arg_dones_    = dones.data_ptr<int8_t>();
+        so_arg_num_envs_ = num_envs;
+        so_kernel_args_[0] = &so_arg_states_;
+        so_kernel_args_[1] = &so_arg_actions_;
+        so_kernel_args_[2] = &so_arg_rewards_;
+        so_kernel_args_[3] = &so_arg_dones_;
+        so_kernel_args_[4] = &so_arg_num_envs_;
+
+        int so_block = 64;
+        int so_grid = (num_envs + so_block - 1) / so_block;
+        so_kparams_.func           = (void*)step_only_kernel;
+        so_kparams_.gridDim        = dim3(so_grid, 1, 1);
+        so_kparams_.blockDim       = dim3(so_block, 1, 1);
+        so_kparams_.sharedMemBytes = 0;
+        so_kparams_.kernelParams   = so_kernel_args_;
+        so_kparams_.extra          = nullptr;
+
+        last_actions_ptr_ = initial_actions_ptr;
+
         CRAFTAX_CHECK_CUDA(
             cudaGraphInstantiate(&graph_exec_, graph_, nullptr, nullptr, 0),
             "cudaGraphInstantiate failed");
@@ -363,8 +403,11 @@ public:
 
 #if CRAFTAX_STEP_USE_GRAPH
         if (use_split_kernels) {
-            // 1. Have the user's stream signal that any prior writes
-            //    to `actions` are visible.
+            const int32_t* user_actions = actions.data_ptr<int32_t>();
+
+            // 1. Cross-stream sync: user_stream -> graph_stream_.
+            //    Ensures any prior writes to the user's `actions`
+            //    tensor are visible to the captured graph.
             CRAFTAX_CHECK_CUDA(
                 cudaEventRecord(user_to_graph_, user_stream),
                 "cudaEventRecord(user_to_graph_) failed");
@@ -372,27 +415,23 @@ public:
                 cudaStreamWaitEvent(graph_stream_, user_to_graph_, 0),
                 "cudaStreamWaitEvent(graph_stream_) failed");
 
-            // 2. Copy user's actions into the stable buffer the
-            //    captured graph reads from. This memcpy is *not* part
-            //    of the captured graph — it runs on graph_stream_
-            //    each step before the graph launches.
-            CRAFTAX_CHECK_CUDA(
-                cudaMemcpyAsync(
-                    actions_stable.data_ptr<int32_t>(),
-                    actions.data_ptr<int32_t>(),
-                    num_envs * sizeof(int32_t),
-                    cudaMemcpyDeviceToDevice,
-                    graph_stream_),
-                "cudaMemcpyAsync(actions -> actions_stable) failed");
-
-            // 3. Build the graph on the first step; subsequent steps
-            //    just patch reset_seed and replay.
+            // 2. Build the graph on the first step. Subsequent steps
+            //    patch step_only's actions ptr (only when changed)
+            //    and worldgen's reset_seed, then replay. No memcpy.
             if (!graph_initialized_) {
-                build_graph(reset_seed);
+                build_graph(user_actions, reset_seed);
                 CRAFTAX_CHECK_CUDA(
                     cudaGraphLaunch(graph_exec_, graph_stream_),
                     "cudaGraphLaunch (initial) failed");
             } else {
+                if (user_actions != last_actions_ptr_) {
+                    so_arg_actions_ = user_actions;
+                    CRAFTAX_CHECK_CUDA(
+                        cudaGraphExecKernelNodeSetParams(
+                            graph_exec_, step_node_, &so_kparams_),
+                        "cudaGraphExecKernelNodeSetParams(step) failed");
+                    last_actions_ptr_ = user_actions;
+                }
                 wg_arg_reset_seed_ = reset_seed;
                 CRAFTAX_CHECK_CUDA(
                     cudaGraphExecKernelNodeSetParams(
@@ -403,7 +442,7 @@ public:
                     "cudaGraphLaunch failed");
             }
 
-            // 4. Have the user stream wait for the graph to finish so
+            // 3. Cross-stream sync: graph_stream_ -> user_stream so
             //    subsequent torch ops see the obs/rewards/dones writes.
             CRAFTAX_CHECK_CUDA(
                 cudaEventRecord(graph_to_user_, graph_stream_),

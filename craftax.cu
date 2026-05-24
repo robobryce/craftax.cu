@@ -1034,7 +1034,8 @@ __device__ __forceinline__ float wang_uniform(uint32_t key) {
 // Driven by a CUB-compacted done_indices buffer: blocks beyond num_done
 // early-exit. Eliminates the warp-divergent worldgen path that pinned
 // autoreset_obs_kernel runtime to a single env's serial generate_world.
-extern "C" __global__ void worldgen_done_kernel(
+extern "C" __global__ __launch_bounds__(256, 4)
+void worldgen_done_kernel(
     EnvState* states, const int32_t* __restrict__ done_indices,
     const int32_t* __restrict__ num_done,
     int num_envs, uint64_t reset_seed

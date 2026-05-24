@@ -1084,6 +1084,11 @@ extern "C" __global__ void worldgen_done_kernel(
             s_cos[o] = __cosf(a);
             s_sin[o] = __sinf(a);
         }
+        // tid==0 resets s_has_diamond inside the angle-gen window so it
+        // doesn't need its own __syncthreads before the cell loop — the
+        // post-angle barrier covers both publications.
+        __shared__ int s_has_diamond;
+        if (tid == 0) s_has_diamond = 0;
         __syncthreads();
 
         // (1) Skip the GRASS init pass — every cell in s_map is overwritten
@@ -1104,6 +1109,11 @@ extern "C" __global__ void worldgen_done_kernel(
         int total_cells = MAP_SIZE * MAP_SIZE; // 4096
         uint32_t cell_base = (uint32_t)env_seed_id ^ (uint32_t)(reset_seed & 0xFFFFFFFFu);
 
+        // Detect diamond presence during the cell loop. Per-warp ballot
+        // converts 8 lane-0 atomicOr into a single lane-0 atomicOr at
+        // the end of the loop. Eliminates the separate scan + barrier
+        // that scanned all 4096 shmem bytes a second time.
+        unsigned my_diamond = 0u;
         for (int i = tid; i < total_cells; i += bsz) {
             int r = i / MAP_SIZE;
             int c = i - r * MAP_SIZE;
@@ -1145,32 +1155,29 @@ extern "C" __global__ void worldgen_done_kernel(
                 if (tree_roll > 0.8f) blk = BLK_TREE;
             }
 
+            // Player spawn cell forced to GRASS (saves a separate tid==0
+            // write below). center_idx = center*MAP_SIZE + center = 2080.
+            if (i == (center * MAP_SIZE + center)) blk = BLK_GRASS;
+
+            my_diamond |= (blk == BLK_DIAMOND);
+
             // Each cell writes its own byte in unpacked scratch. No atomics
             // needed: distinct cells have distinct indices.
             s_map[r * MAP_SIZE + c] = (uint8_t)blk;
         }
+        // Per-warp ballot reduces 8 atomic ops to 1 per warp.
+        if (__any_sync(0xffffffff, my_diamond) && (tid & 31) == 0)
+            atomicOr(&s_has_diamond, 1);
         __syncthreads();
 
-        // (3a) Parallel diamond check: every thread scans its slice of
-        // the 4096 cells in shmem and OR-reduces into a shared flag.
-        __shared__ int s_has_diamond;
-        if (tid == 0) s_has_diamond = 0;
-        __syncthreads();
-        int my_diamond = 0;
-        for (int i = tid; i < total_cells; i += bsz) {
-            if (s_map[i] == BLK_DIAMOND) my_diamond = 1;
-        }
-        if (my_diamond) atomicOr(&s_has_diamond, 1);
-        __syncthreads();
-
-        // (3b) Thread 0 finishes the worldgen (player init, mob clears,
-        // diamond fixup using the still-warm Philox state, etc).
-        // The diamond fixup and player-spawn-grass writes operate on the
-        // unpacked shmem map; the final pack pass below produces the
-        // 4-bit-packed s.map_packed in global.
+        // (3) Thread 0 finishes the (rare) diamond fixup + persists the
+        // env RNG state and the player position scalars; everything else
+        // (mob/inventory/plant/achievement zero-init) is parallelized
+        // across the block below this branch. The diamond fixup writes
+        // operate on the unpacked shmem map; the final pack pass packs
+        // both the sweep results and the fixup byte into s.map_packed.
         if (tid == 0) {
-            // Player spawn cell forced to GRASS (in shmem; gets packed below).
-            s_map[center * MAP_SIZE + center] = (uint8_t)BLK_GRASS;
+            // Player spawn cell GRASS write moved into the cell loop above.
 
             // Diamond fixup (rare). Use Wang hash for the (r,c) probe
             // sequence — uniform draws are all that's required, and Wang

@@ -1118,19 +1118,22 @@ __device__ __forceinline__ void spawn_mobs_warp(
 
     // The spawn gates use the env's rng (not per-lane). Lane 0 evaluates,
     // shfl-broadcasts the gates so all lanes know whether to enter the
-    // cooperative try_spawn phase.
-    bool gate_cow = false, gate_zombie = false, gate_skel = false;
+    // cooperative try_spawn phase. Pack 3 gates into one int for a
+    // single shfl_sync rather than 3 separate broadcasts.
+    int gate_packed = 0;
     if (lane == 0) {
         uint64_t local_rng = *base_rng;
-        gate_cow = (n_cows < MAX_COWS) && (rand_f(&local_rng) < 0.1f);
+        bool gc = (n_cows < MAX_COWS) && (rand_f(&local_rng) < 0.1f);
         float zombie_chance = 0.02f + 0.1f * (1.0f - s.light_level) * (1.0f - s.light_level);
-        gate_zombie = (n_zombies < MAX_ZOMBIES) && (rand_f(&local_rng) < zombie_chance);
-        gate_skel = (n_skels < MAX_SKELETONS) && (rand_f(&local_rng) < 0.05f);
+        bool gz = (n_zombies < MAX_ZOMBIES) && (rand_f(&local_rng) < zombie_chance);
+        bool gs = (n_skels < MAX_SKELETONS) && (rand_f(&local_rng) < 0.05f);
+        gate_packed = (gc ? 1 : 0) | (gz ? 2 : 0) | (gs ? 4 : 0);
         *base_rng = local_rng;
     }
-    gate_cow = __shfl_sync(0xffffffff, gate_cow, 0);
-    gate_zombie = __shfl_sync(0xffffffff, gate_zombie, 0);
-    gate_skel = __shfl_sync(0xffffffff, gate_skel, 0);
+    gate_packed = __shfl_sync(0xffffffff, gate_packed, 0);
+    bool gate_cow = (gate_packed & 1) != 0;
+    bool gate_zombie = (gate_packed & 2) != 0;
+    bool gate_skel = (gate_packed & 4) != 0;
 
     if (gate_cow) {
         int r, c;

@@ -1044,6 +1044,139 @@ __device__ __forceinline__ void update_plants_warp(
     __syncwarp();
 }
 
+// Cooperative spawn_mobs: parallelize the 20-attempt try_spawn loop
+// across 20 lanes. Each lane generates a candidate (r, c) and tests
+// validity in parallel; lowest valid lane wins via __ballot_sync /
+// __ffs. With 3 mob types (cow/zombie/skel), runs 3 spawn rounds.
+//
+// Spawn rounds are gated by rand_f (gates ~0.05-0.1 prob) AND by
+// existing mob counts (need < MAX_TYPE). When the gate fails, no
+// cooperative work; cheap.
+__device__ __forceinline__ bool try_spawn_warp(
+    EnvState& s,
+    const uint8_t* __restrict__ map_packed,
+    uint64_t* base_rng,
+    int min_dist, int max_dist,
+    bool need_grass, bool need_path,
+    int lane,
+    int* out_r, int* out_c
+) {
+    int pr = s.player_r, pc = s.player_c;
+
+    // Each of 20 lanes generates one candidate. Use lane-specific RNG
+    // seeded from base_rng so candidates are independent.
+    uint64_t my_rng = lane_rng_seed(*base_rng, lane);
+    // Advance my_rng by lane to differentiate streams beyond just seed.
+    if (lane < 20) {
+        // Burn a few RNG draws to spread the streams.
+        rng_next_u64(&my_rng);
+    }
+
+    int r = 0, c = 0;
+    bool valid = false;
+
+    if (lane < 20) {
+        r = rand_int(&my_rng, MAP_SIZE);
+        c = rand_int(&my_rng, MAP_SIZE);
+        int dist = l1_dist(r, c, pr, pc);
+        if (dist >= min_dist && dist < max_dist
+            && !has_mob_at(s, r, c)
+            && !(r == pr && c == pc)) {
+            int8_t blk = map_get(map_packed, r, c);
+            if (need_grass) valid = (blk == BLK_GRASS);
+            else if (need_path) valid = (blk == BLK_PATH);
+            else valid = (blk == BLK_GRASS || blk == BLK_PATH);
+        }
+    }
+
+    // Find lowest lane with valid candidate.
+    unsigned valid_mask = __ballot_sync(0xffffffff, valid);
+    if (valid_mask == 0) return false;
+
+    int winner = __ffs(valid_mask) - 1;
+    int wr = __shfl_sync(0xffffffff, r, winner);
+    int wc = __shfl_sync(0xffffffff, c, winner);
+
+    *out_r = wr; *out_c = wc;
+
+    // Advance base_rng to make the spawn observably different per call.
+    if (lane == 0) rng_next_u64(base_rng);
+    return true;
+}
+
+__device__ __forceinline__ void spawn_mobs_warp(
+    EnvState& s,
+    const uint8_t* __restrict__ map_packed,
+    uint64_t* base_rng,
+    int lane
+) {
+    // Counts via __popc on the packed bitmask.
+    uint32_t bm = s.mob_plant_bm;
+    int n_zombies = __popc((bm >> ZOMBIE_MASK_BIT_OFFSET) & ((1u << MAX_ZOMBIES) - 1u));
+    int n_cows    = __popc((bm >> COW_MASK_BIT_OFFSET)    & ((1u << MAX_COWS) - 1u));
+    int n_skels   = __popc((bm >> SKEL_MASK_BIT_OFFSET)   & ((1u << MAX_SKELETONS) - 1u));
+
+    // The spawn gates use the env's rng (not per-lane). Lane 0 evaluates,
+    // shfl-broadcasts the gates so all lanes know whether to enter the
+    // cooperative try_spawn phase.
+    bool gate_cow = false, gate_zombie = false, gate_skel = false;
+    if (lane == 0) {
+        uint64_t local_rng = *base_rng;
+        gate_cow = (n_cows < MAX_COWS) && (rand_f(&local_rng) < 0.1f);
+        float zombie_chance = 0.02f + 0.1f * (1.0f - s.light_level) * (1.0f - s.light_level);
+        gate_zombie = (n_zombies < MAX_ZOMBIES) && (rand_f(&local_rng) < zombie_chance);
+        gate_skel = (n_skels < MAX_SKELETONS) && (rand_f(&local_rng) < 0.05f);
+        *base_rng = local_rng;
+    }
+    gate_cow = __shfl_sync(0xffffffff, gate_cow, 0);
+    gate_zombie = __shfl_sync(0xffffffff, gate_zombie, 0);
+    gate_skel = __shfl_sync(0xffffffff, gate_skel, 0);
+
+    if (gate_cow) {
+        int r, c;
+        if (try_spawn_warp(s, map_packed, base_rng, 3, MOB_DESPAWN_DIST, true, false, lane, &r, &c)) {
+            if (lane == 0) {
+                for (int i = 0; i < MAX_COWS; i++) {
+                    if (!cow_mask_get(s, i)) {
+                        cow_mask_set(s, i, true); s.cow_r[i] = (uint8_t)r; s.cow_c[i] = (uint8_t)c; s.cow_hp[i] = 3;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if (gate_zombie) {
+        int r, c;
+        if (try_spawn_warp(s, map_packed, base_rng, 9, MOB_DESPAWN_DIST, false, false, lane, &r, &c)) {
+            if (lane == 0) {
+                for (int i = 0; i < MAX_ZOMBIES; i++) {
+                    if (!zombie_mask_get(s, i)) {
+                        zombie_mask_set(s, i, true); s.zombie_r[i] = (uint8_t)r; s.zombie_c[i] = (uint8_t)c;
+                        s.zombie_hpcd[i] = 5;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if (gate_skel) {
+        int r, c;
+        if (try_spawn_warp(s, map_packed, base_rng, 9, MOB_DESPAWN_DIST, false, true, lane, &r, &c)) {
+            if (lane == 0) {
+                for (int i = 0; i < MAX_SKELETONS; i++) {
+                    if (!skel_mask_get(s, i)) {
+                        skel_mask_set(s, i, true); s.skel_r[i] = (uint8_t)r; s.skel_c[i] = (uint8_t)c;
+                        s.skel_hpcd[i] = 3;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
 __device__ __forceinline__ void update_intrinsics(EnvState& s, int action) {
     bool sleeping = is_sleeping_get(s);
     if (action == ACT_SLEEP && s.energy < 9) sleeping = true;
@@ -1608,11 +1741,7 @@ void step_only_kernel_warp(
     // dependencies).
     update_mobs_warp(s, env_map, &s_rng, lane);
 
-    if (lane == 0) {
-        uint64_t local_rng = s_rng;
-        spawn_mobs(s, env_map, &local_rng);
-        s_rng = local_rng;
-    }
+    spawn_mobs_warp(s, env_map, &s_rng, lane);
     __syncwarp();
 
     update_plants_warp(s, env_map, lane);

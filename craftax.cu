@@ -104,6 +104,59 @@ __device__ __forceinline__ float perlin_2d_cs_f2(
     return (nx0 + v * (nx1 - nx0) + 1.0f) * 0.5f;
 }
 
+// Perlin position struct: hoist (fx, fy, u, v, corner indices) once per
+// cell so the 4 perlin calls reuse them. Saves 4 floorfs, 4 fx-1.0f, 4
+// perlin_interp polynomials, 4 corner-index calcs per cell — ~24 ops/cell
+// over 4096 cells = ~98k ops saved per env.
+//
+// For this kernel's call sites x and y are non-negative and bounded by
+// (MAP_SIZE-1) / scale = 63 * 9 / 64 ≈ 8.86, so x0 ∈ [0, 8] always.
+// The wrap-handling (x0 - (x0/N)*N + adjust if < 0) is dead for that
+// range; x1w = x0+1 stays in [1, 9] < grid_size so the mod is redundant.
+struct PerlinPos {
+    float fx, fy, u, v, fx1, fy1;
+    int i00, i10, i01, i11;
+};
+__device__ __forceinline__ PerlinPos perlin_pos(float x, float y, int grid_size) {
+    PerlinPos p;
+    int x0 = (int)floorf(x), y0 = (int)floorf(y);
+    p.fx = x - x0; p.fy = y - y0;
+    p.fx1 = p.fx - 1.0f; p.fy1 = p.fy - 1.0f;
+    p.u = perlin_interp(p.fx); p.v = perlin_interp(p.fy);
+    // x0/y0 already in [0, 8] for our usage; skip wrap.
+    int x0w = x0;
+    int y0w = y0;
+    int x1w = x0 + 1;
+    int y1w = y0 + 1;
+    p.i00 = x0w * grid_size + y0w;
+    p.i10 = x1w * grid_size + y0w;
+    p.i01 = x0w * grid_size + y1w;
+    p.i11 = x1w * grid_size + y1w;
+    return p;
+}
+
+// Float2-packed (cos, sin) variant taking pre-hoisted PerlinPos.
+// Removes redundant floorf / fx-1 / perlin_interp / corner-index
+// calculations — they get amortised across the 4 layers per cell.
+__device__ __forceinline__ float perlin_2d_cs_f2_p(
+    const PerlinPos& p,
+    const float2* __restrict__ cs_pair
+) {
+    float2 a00 = cs_pair[p.i00];
+    float2 a10 = cs_pair[p.i10];
+    float2 a01 = cs_pair[p.i01];
+    float2 a11 = cs_pair[p.i11];
+
+    float n00 = a00.x * p.fx  + a00.y * p.fy;
+    float n10 = a10.x * p.fx1 + a10.y * p.fy;
+    float n01 = a01.x * p.fx  + a01.y * p.fy1;
+    float n11 = a11.x * p.fx1 + a11.y * p.fy1;
+
+    float nx0 = n00 + p.u * (n10 - n00);
+    float nx1 = n01 + p.u * (n11 - n01);
+    return (nx0 + p.v * (nx1 - nx0) + 1.0f) * 0.5f;
+}
+
 // ============================================================
 // World Generation (Reset)
 // ============================================================
@@ -1323,6 +1376,10 @@ void worldgen_done_kernel(
             float nr = (float)r / scale;
             float nc = (float)c / scale;
 
+            // Hoist position info (fx, fy, u, v, corner indices) once
+            // per cell; reused across the perlin calls (saves ~24 ops/cell).
+            PerlinPos pp = perlin_pos(nr, nc, GRID);
+
             // Always need water/mountain noise for the WATER/SAND/STONE
             // branch decision. Defer tree_noise and path_noise — they are
             // only needed in specific sub-branches:
@@ -1331,8 +1388,8 @@ void worldgen_done_kernel(
             //   path_noise: needed only if mountain_val > 0.7 (STONE/PATH).
             // Most cells (~70pct) are GRASS / WATER / SAND outside the
             // mountain region — saves 1-2 perlin calls per cell there.
-            float water_noise    = perlin_2d_cs_f2(nr, nc, &s_cs[  0], GRID);
-            float mountain_noise = perlin_2d_cs_f2(nr, nc, &s_cs[100], GRID);
+            float water_noise    = perlin_2d_cs_f2_p(pp, &s_cs[  0]);
+            float mountain_noise = perlin_2d_cs_f2_p(pp, &s_cs[100]);
 
             float dist = sqrtf((float)((r-center)*(r-center) + (c-center)*(c-center)));
             float prox = 1.0f - min_f(dist / 20.0f, 1.0f);
@@ -1347,8 +1404,8 @@ void worldgen_done_kernel(
             } else if (mountain_val > 0.7f) {
                 // Mountain branch: need path_noise (PATH check) and
                 // tree_noise (LAVA check). Lazy-compute here.
-                float path_noise = perlin_2d_cs_f2(nr, nc, &s_cs[300], GRID);
-                float tree_noise = perlin_2d_cs_f2(nr, nc, &s_cs[200], GRID);
+                float path_noise = perlin_2d_cs_f2_p(pp, &s_cs[300]);
+                float tree_noise = perlin_2d_cs_f2_p(pp, &s_cs[200]);
                 blk = BLK_STONE;
                 if (path_noise > 0.8f) blk = BLK_PATH;
                 if (mountain_val > 0.85f && water_noise > 0.4f) blk = BLK_PATH;
@@ -1365,7 +1422,7 @@ void worldgen_done_kernel(
             }
             if (blk == BLK_GRASS) {
                 // GRASS branch: need tree_noise for tree-roll. Lazy-compute.
-                float tree_noise = perlin_2d_cs_f2(nr, nc, &s_cs[200], GRID);
+                float tree_noise = perlin_2d_cs_f2_p(pp, &s_cs[200]);
                 if (tree_noise > 0.5f) {
                     float tree_roll = wang_uniform(cell_base * 2246822519u + (uint32_t)i + 4096u);
                     if (tree_roll > 0.8f) blk = BLK_TREE;

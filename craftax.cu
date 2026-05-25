@@ -768,9 +768,11 @@ __device__ __forceinline__ void update_mobs_warp(
     uint64_t my_rng = lane_rng_seed(*base_rng, lane);
 
     // Warp-reduced accumulators: only lane 0 commits at end of mobs.
+    // Note: zombie/cow/skel updates only CLEAR mask bits (despawn) — they
+    // never SET them (spawn happens in spawn_mobs_warp). So mask_set is
+    // unused here; we only track mask_clr.
     int health_delta = 0;
     bool sleep_clear = false;
-    uint32_t mask_set = 0;
     uint32_t mask_clr = 0;
 
     // ---------- Phase 1: zombies (lanes 0..MAX_ZOMBIES-1) ----------
@@ -896,14 +898,13 @@ __device__ __forceinline__ void update_mobs_warp(
         }
     }
 
-    // Reduce mask_set/mask_clr/health/sleep across the warp before the
-    // serial arrow-fire block. Lane 0 needs the latest mob_plant_bm
-    // value to find a free arrow slot.
+    // Reduce mask_clr/health/sleep across the warp before the serial
+    // arrow-fire block. Lane 0 needs the latest mob_plant_bm value to
+    // find a free arrow slot.
     // Hopper sm_80+ exposes single-instruction warp reductions
     // (__reduce_*_sync) that are faster than the 5-stage shfl_xor chain.
     health_delta = (int)__reduce_add_sync(0xffffffff, (uint32_t)health_delta);
     bool sleep_clear_any = __any_sync(0xffffffff, sleep_clear);
-    mask_set = __reduce_or_sync(0xffffffff, mask_set);
     mask_clr = __reduce_or_sync(0xffffffff, mask_clr);
 
     // Lane 0 commits zombie/cow/skel mask updates and health damage,
@@ -911,7 +912,7 @@ __device__ __forceinline__ void update_mobs_warp(
     if (lane == 0) {
         if (health_delta != 0) s.health += (int8_t)health_delta;
         if (sleep_clear_any) is_sleeping_set(s, false);
-        s.mob_plant_bm = (s.mob_plant_bm & ~mask_clr) | mask_set;
+        s.mob_plant_bm = s.mob_plant_bm & ~mask_clr;
     }
 
     // Collect skel fire requests via __ballot_sync. Lane 0 then iterates

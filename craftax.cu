@@ -935,15 +935,42 @@ __device__ __forceinline__ void build_observation_tile_v4(
     constexpr int VEC_FULL_END = VEC_FULL_ITERS * VEC_STRIDE;
 
     float4* obs_v4 = (float4*)obs;
+    // Walk (cell, ch) entirely arithmetically across all iters. Compute
+    // (cell, ch) ONCE for tid (iter=0); each subsequent iter advances by
+    // VEC_STRIDE = TILE_SIZE*4 features which decomposes at compile time
+    // as (CELL_STEP, CH_STEP) = (VEC_STRIDE/21, VEC_STRIDE%21). Eliminates
+    // the per-iter divide-by-21 entirely after iter=0.
+    constexpr int CELL_STEP = VEC_STRIDE / OBS_MAP_CHANNELS;
+    constexpr int CH_STEP   = VEC_STRIDE - CELL_STEP * OBS_MAP_CHANNELS;
+    int base0 = tid * 4;
+    int cell  = base0 / OBS_MAP_CHANNELS;
+    int ch    = base0 - cell * OBS_MAP_CHANNELS;
+    auto value_for = [&](int c, int h) -> float {
+        CellInfo info = cells[c];
+        if (h < NUM_BLOCK_TYPES) {
+            return (info.blk == (uint8_t)h) ? 1.0f : 0.0f;
+        } else {
+            int mob_ch = h - NUM_BLOCK_TYPES;
+            return ((info.mob_mask >> mob_ch) & 1u) ? 1.0f : 0.0f;
+        }
+    };
     #pragma unroll 1
     for (int iter = 0; iter < VEC_FULL_ITERS; iter++) {
-        int base = iter * VEC_STRIDE + tid * 4;
+        // Walk 4 consecutive (cell, ch) pairs from (cell, ch).
+        int c0 = cell, h0 = ch;
+        int c1 = c0,   h1 = h0 + 1; if (h1 >= OBS_MAP_CHANNELS) { h1 -= OBS_MAP_CHANNELS; c1 = c0 + 1; }
+        int c2 = c1,   h2 = h1 + 1; if (h2 >= OBS_MAP_CHANNELS) { h2 -= OBS_MAP_CHANNELS; c2 = c1 + 1; }
+        int c3 = c2,   h3 = h2 + 1; if (h3 >= OBS_MAP_CHANNELS) { h3 -= OBS_MAP_CHANNELS; c3 = c2 + 1; }
         float4 v;
-        v.x = grid_feature_value(cells, base + 0);
-        v.y = grid_feature_value(cells, base + 1);
-        v.z = grid_feature_value(cells, base + 2);
-        v.w = grid_feature_value(cells, base + 3);
+        v.x = value_for(c0, h0);
+        v.y = value_for(c1, h1);
+        v.z = value_for(c2, h2);
+        v.w = value_for(c3, h3);
         __stwt(obs_v4 + iter * TILE_SIZE + tid, v);
+        // Advance to next iter's base by (CELL_STEP, CH_STEP) with rollover.
+        cell += CELL_STEP;
+        ch   += CH_STEP;
+        if (ch >= OBS_MAP_CHANNELS) { ch -= OBS_MAP_CHANNELS; cell++; }
     }
 
     // Scalar tail covering [VEC_FULL_END, OBS_DIM).

@@ -1165,11 +1165,13 @@ void step_only_kernel_warp(
     // Cooperative LDG.128 load. With map_packed extracted, EnvState is
     // ~208 bytes / 13 chunks — fits in a single warp stride (lanes >= 13
     // predicated off). Down from 5 strides * 32 lanes pre-extraction.
+    // __ldcs cache-streaming: read once into shmem then mutate, no L1
+    // caching benefit — frees L1 for env_map per-call map_get reads.
     const uint4* g_state_u4 = reinterpret_cast<const uint4*>(&states[env_idx]);
     uint4* s_state_u4 = reinterpret_cast<uint4*>(s_state_buf);
     #pragma unroll
     for (int i = lane; i < N16; i += 32) {
-        s_state_u4[i] = g_state_u4[i];
+        s_state_u4[i] = __ldcs(&g_state_u4[i]);
     }
     __syncwarp();
 
@@ -1277,11 +1279,13 @@ void step_only_kernel_warp(
     // Cooperative writeback: 32 lanes, 16-byte stores back to gmem.
     // Only the small EnvState header — map_packed already lives in its
     // own gmem buffer and is mutated in-place by do_action/place_block.
+    // __stwt (cache-streaming write): we don't re-read the state in this
+    // kernel, so bypass L1 to avoid polluting it with the writeback.
     __syncwarp();
     uint4* g_state_w = reinterpret_cast<uint4*>(&states[env_idx]);
     #pragma unroll
     for (int i = lane; i < N16; i += 32) {
-        g_state_w[i] = s_state_u4[i];
+        __stwt(&g_state_w[i], s_state_u4[i]);
     }
 
     // Atomic compaction into done_indices. Replaces cub::DeviceSelect.
@@ -1337,10 +1341,13 @@ void step_only_kernel(
     bool warp_full = (warp_env_base + ENVS_PER_WARP <= num_envs);
     if (warp_full) {
         // Fast path: all 32 envs are valid, so we can do the cooperative
-        // load without a per-stride bounds check.
+        // load without a per-stride bounds check. Use __ldcs (cache-
+        // streaming) to bypass L1 — EnvState is read once into shmem then
+        // mutated, so L1 caching doesn't help and bypassing frees L1 for
+        // env_map's per-thread per-call map_get reads.
         #pragma unroll
         for (int i = lane; i < total_chunks; i += 32) {
-            s_state_warp[i] = g_state_warp[i];
+            s_state_warp[i] = __ldcs(&g_state_warp[i]);
         }
     } else {
         // Slow path: tail warp may have fewer than 32 valid envs.
@@ -1349,7 +1356,7 @@ void step_only_kernel(
             int env_in_warp = i / N16;
             int g_idx = warp_env_base + env_in_warp;
             if (g_idx < num_envs) {
-                s_state_warp[i] = g_state_warp[i];
+                s_state_warp[i] = __ldcs(&g_state_warp[i]);
             }
         }
     }
@@ -1415,18 +1422,20 @@ void step_only_kernel(
 
     __syncwarp();
     // Cooperative writeback of all 32 envs' state headers.
+    // __stwt cache-streaming: bypass L1 since this kernel doesn't re-read
+    // the state, so writeback shouldn't pollute L1.
     uint4* g_state_w = reinterpret_cast<uint4*>(&states[warp_env_base]);
     if (warp_full) {
         #pragma unroll
         for (int i = lane; i < total_chunks; i += 32) {
-            g_state_w[i] = s_state_warp[i];
+            __stwt(&g_state_w[i], s_state_warp[i]);
         }
     } else {
         for (int i = lane; i < total_chunks; i += 32) {
             int env_in_warp = i / N16;
             int g_idx = warp_env_base + env_in_warp;
             if (g_idx < num_envs) {
-                g_state_w[i] = s_state_warp[i];
+                __stwt(&g_state_w[i], s_state_warp[i]);
             }
         }
     }

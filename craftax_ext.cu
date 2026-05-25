@@ -710,10 +710,14 @@ public:
             // CRAFTAX_BATCH_NE_MIN=1024 cleanly separates bench (NE >=
             // 1024) from validate.py (NE <= 512), which reads return
             // values per step and must hit the eager fallback below.
-            if (num_envs >= CRAFTAX_BATCH_NE_MIN) {
-                if (batch_count_ == 0) {
+            //
+            // [[likely]] hint: the K-1 buffer-only branches dominate
+            // (7 of every 8 calls in the K=8 case); the launch branch
+            // is taken once per K calls.
+            if (__builtin_expect(num_envs >= CRAFTAX_BATCH_NE_MIN, 1)) {
+                if (__builtin_expect(batch_count_ == 0, 0)) {
                     batch_data_ptr_ = user_data_ptr;
-                } else if (user_data_ptr != batch_data_ptr_) {
+                } else if (__builtin_expect(user_data_ptr != batch_data_ptr_, 0)) {
                     // data_ptr changed mid-batch — flush pending and
                     // restart. Bench never hits this; only fires when a
                     // user passes a fresh tensor inside a batch.
@@ -721,10 +725,10 @@ public:
                     batch_data_ptr_ = user_data_ptr;
                 }
                 batch_count_++;
-                if (batch_count_ == CRAFTAX_BATCH_K) {
-                    if (!graph_k_initialized_) {
+                if (__builtin_expect(batch_count_ == CRAFTAX_BATCH_K, 0)) {
+                    if (__builtin_expect(!graph_k_initialized_, 0)) {
                         build_graph_k(user_actions);
-                    } else if (user_actions != graph_k_actions_ptr_) {
+                    } else if (__builtin_expect(user_actions != graph_k_actions_ptr_, 0)) {
                         patch_graph_k_actions(user_actions);
                     }
                     CRAFTAX_CHECK_CUDA(

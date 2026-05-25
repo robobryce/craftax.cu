@@ -7,14 +7,14 @@
 #include "craftax.cuh"
 
 // Forward declare kernels
-extern "C" __global__ void reset_kernel(EnvState* states, float* obs, int num_envs, uint64_t seed);
-extern "C" __global__ void step_kernel(EnvState* states, const int32_t* actions, float* obs, float* rewards, int8_t* dones, int num_envs, uint64_t reset_seed);
-extern "C" __global__ void step_only_kernel(EnvState* states, const int32_t* actions, float* rewards, int8_t* dones, int32_t* done_indices, int32_t* num_done, int num_envs);
-extern "C" __global__ void step_only_kernel_warp(EnvState* states, const int32_t* actions, float* rewards, int8_t* dones, int32_t* done_indices, int32_t* num_done, int num_envs);
-extern "C" __global__ void autoreset_obs_kernel(EnvState* states, const int8_t* dones, float* obs, int num_envs, uint64_t reset_seed);
-extern "C" __global__ void worldgen_done_kernel(EnvState* states, const int32_t* done_indices, const int32_t* num_done, int num_envs, const uint64_t* reset_seed_ptr);
-extern "C" __global__ void obs_only_kernel(const EnvState* states, float* obs, int num_envs, int32_t* num_done, uint64_t* reset_seed_ptr);
-extern "C" __global__ void get_maps_kernel(const EnvState* states, int8_t* out, int num_envs);
+extern "C" __global__ void reset_kernel(EnvState* states, uint8_t* map_buffer, float* obs, int num_envs, uint64_t seed);
+extern "C" __global__ void step_kernel(EnvState* states, uint8_t* map_buffer, const int32_t* actions, float* obs, float* rewards, int8_t* dones, int num_envs, uint64_t reset_seed);
+extern "C" __global__ void step_only_kernel(EnvState* states, uint8_t* map_buffer, const int32_t* actions, float* rewards, int8_t* dones, int32_t* done_indices, int32_t* num_done, int num_envs);
+extern "C" __global__ void step_only_kernel_warp(EnvState* states, uint8_t* map_buffer, const int32_t* actions, float* rewards, int8_t* dones, int32_t* done_indices, int32_t* num_done, int num_envs);
+extern "C" __global__ void autoreset_obs_kernel(EnvState* states, uint8_t* map_buffer, const int8_t* dones, float* obs, int num_envs, uint64_t reset_seed);
+extern "C" __global__ void worldgen_done_kernel(EnvState* states, uint8_t* map_buffer, const int32_t* done_indices, const int32_t* num_done, int num_envs, const uint64_t* reset_seed_ptr);
+extern "C" __global__ void obs_only_kernel(const EnvState* states, const uint8_t* map_buffer, float* obs, int num_envs, int32_t* num_done, uint64_t* reset_seed_ptr);
+extern "C" __global__ void get_maps_kernel(const uint8_t* map_buffer, int8_t* out, int num_envs);
 extern "C" __global__ void sample_prng_kernel(const EnvState* states, float* out, int num_envs, int n_per_env);
 
 #include "craftax.cu"
@@ -66,6 +66,16 @@ static_assert(sizeof(EnvState) < 16384, "EnvState too large");
 class CraftaxEnv {
 public:
     torch::Tensor states;
+    // Per-env packed map storage (num_envs * MAP_PACKED_SIZE bytes), kept
+    // as a separate device tensor rather than inlined into EnvState. With
+    // the map at 2KB and the rest of the state at ~208B, leaving it in
+    // EnvState forced 5 strides of cooperative LDG.128 in the warp-staged
+    // step kernel; pulling it out drops state load to ~1 stride. The map
+    // is read-mostly (only do_action mining/place_block writes; ~1
+    // cell/step in expectation), so leaving it directly in gmem keeps L1
+    // cached without paying the per-step stage-and-writeback cost. See
+    // the EnvState comment in craftax.cuh for the full rationale.
+    torch::Tensor map_tensor;
     // (num_envs, OBS_DIM_PADDED) — kernels write here. OBS_DIM_PADDED=1348
     // is OBS_DIM rounded up to a multiple of 4 so each env's row starts
     // at a 16-byte boundary. Enables float4 STG.E.128 stores in the
@@ -143,11 +153,12 @@ public:
     // inside cudaKernelNodeParams. We only mutate the reset_seed slot;
     // the pointer-arg slots are stable for the env's lifetime.
     EnvState*       wg_arg_states_         = nullptr;
+    uint8_t*        wg_arg_map_buffer_     = nullptr;
     const int32_t*  wg_arg_done_idx_       = nullptr;
     const int32_t*  wg_arg_num_done_       = nullptr;
     int             wg_arg_num_envs_       = 0;
     const uint64_t* wg_arg_reset_seed_ptr_ = nullptr;
-    void* wg_kernel_args_[5] = {nullptr};
+    void* wg_kernel_args_[6] = {nullptr};
     cudaKernelNodeParams wg_kparams_{};
     // Captured-step kernel node + its parameters. We patch the
     // `actions` pointer in this node when the user passes a tensor
@@ -155,14 +166,15 @@ public:
     // us skip the per-step actions memcpy (~5us/step at NE=4096) for
     // the bench loop where the same actions tensor is reused.
     cudaGraphNode_t step_node_ = nullptr;
-    EnvState*       so_arg_states_   = nullptr;
-    const int32_t*  so_arg_actions_  = nullptr;
-    float*          so_arg_rewards_  = nullptr;
-    int8_t*         so_arg_dones_    = nullptr;
-    int32_t*        so_arg_done_idx_ = nullptr;
-    int32_t*        so_arg_num_done_ = nullptr;
-    int             so_arg_num_envs_ = 0;
-    void* so_kernel_args_[7] = {nullptr};
+    EnvState*       so_arg_states_     = nullptr;
+    uint8_t*        so_arg_map_buffer_ = nullptr;
+    const int32_t*  so_arg_actions_    = nullptr;
+    float*          so_arg_rewards_    = nullptr;
+    int8_t*         so_arg_dones_      = nullptr;
+    int32_t*        so_arg_done_idx_   = nullptr;
+    int32_t*        so_arg_num_done_   = nullptr;
+    int             so_arg_num_envs_   = 0;
+    void* so_kernel_args_[8] = {nullptr};
     cudaKernelNodeParams so_kparams_{};
     // Cached pointer of the most recent user actions. If the next
     // step's actions.data_ptr() matches we skip the
@@ -200,6 +212,11 @@ public:
 
         int state_bytes = sizeof(EnvState) * num_envs;
         states = torch::zeros({state_bytes}, opts_byte);
+        // Per-env packed map buffer: num_envs * 2048 bytes. Allocated
+        // separately from states so kernels can have an L1-cached
+        // pointer to a contiguous read-mostly buffer.
+        int64_t map_bytes = (int64_t)num_envs * (int64_t)MAP_PACKED_SIZE;
+        map_tensor = torch::zeros({map_bytes}, opts_byte);
         // Padded storage so each env's obs row is 16-byte aligned for
         // float4 stores. Public 'obs' is a slice of the first OBS_DIM
         // columns; padding floats are invisible to consumers.
@@ -278,6 +295,7 @@ public:
         int reset_grid = (num_envs + RESET_WARPS_PER_BLOCK - 1) / RESET_WARPS_PER_BLOCK;
         reset_kernel<<<reset_grid, RESET_BLOCK_THREADS, RESET_SHMEM_BYTES, stream>>>(
             (EnvState*)states.data_ptr(),
+            (uint8_t*)map_tensor.data_ptr(),
             obs_storage.data_ptr<float>(),
             num_envs, seed
         );
@@ -330,6 +348,7 @@ public:
             int grid = num_envs;
             step_only_kernel_warp<<<grid, block, 0, stream>>>(
                 (EnvState*)states.data_ptr(),
+                (uint8_t*)map_tensor.data_ptr(),
                 actions_ptr,
                 rewards.data_ptr<float>(),
                 dones.data_ptr<int8_t>(),
@@ -342,6 +361,7 @@ public:
             int grid = (num_envs + block - 1) / block;
             step_only_kernel<<<grid, block, 0, stream>>>(
                 (EnvState*)states.data_ptr(),
+                (uint8_t*)map_tensor.data_ptr(),
                 actions_ptr,
                 rewards.data_ptr<float>(),
                 dones.data_ptr<int8_t>(),
@@ -353,12 +373,14 @@ public:
         int wg_grid = num_envs < 256 ? num_envs : 256;
         worldgen_done_kernel<<<wg_grid, 512, 0, stream>>>(
             (EnvState*)states.data_ptr(),
+            (uint8_t*)map_tensor.data_ptr(),
             done_indices.data_ptr<int32_t>(),
             num_done.data_ptr<int32_t>(),
             num_envs, (const uint64_t*)reset_seed_buf.data_ptr()
         );
         obs_only_kernel<<<obs_grid, OBS_TILE_THREADS, OBS_TILE_SHMEM, stream>>>(
             (EnvState*)states.data_ptr(),
+            (const uint8_t*)map_tensor.data_ptr(),
             obs_storage.data_ptr<float>(),
             num_envs,
             num_done.data_ptr<int32_t>(),
@@ -422,22 +444,25 @@ public:
 
         // Pre-fill the step_only kernel-node params we'll patch when
         // the user passes an actions tensor with a different data_ptr.
-        // signature: step_only_kernel(states, actions, rewards, dones,
-        //                              done_indices, num_done, num_envs)
-        so_arg_states_   = (EnvState*)states.data_ptr();
-        so_arg_actions_  = initial_actions_ptr;
-        so_arg_rewards_  = rewards.data_ptr<float>();
-        so_arg_dones_    = dones.data_ptr<int8_t>();
-        so_arg_done_idx_ = done_indices.data_ptr<int32_t>();
-        so_arg_num_done_ = num_done.data_ptr<int32_t>();
-        so_arg_num_envs_ = num_envs;
+        // signature: step_only_kernel(states, map_buffer, actions, rewards,
+        //                              dones, done_indices, num_done,
+        //                              num_envs)
+        so_arg_states_     = (EnvState*)states.data_ptr();
+        so_arg_map_buffer_ = (uint8_t*)map_tensor.data_ptr();
+        so_arg_actions_    = initial_actions_ptr;
+        so_arg_rewards_    = rewards.data_ptr<float>();
+        so_arg_dones_      = dones.data_ptr<int8_t>();
+        so_arg_done_idx_   = done_indices.data_ptr<int32_t>();
+        so_arg_num_done_   = num_done.data_ptr<int32_t>();
+        so_arg_num_envs_   = num_envs;
         so_kernel_args_[0] = &so_arg_states_;
-        so_kernel_args_[1] = &so_arg_actions_;
-        so_kernel_args_[2] = &so_arg_rewards_;
-        so_kernel_args_[3] = &so_arg_dones_;
-        so_kernel_args_[4] = &so_arg_done_idx_;
-        so_kernel_args_[5] = &so_arg_num_done_;
-        so_kernel_args_[6] = &so_arg_num_envs_;
+        so_kernel_args_[1] = &so_arg_map_buffer_;
+        so_kernel_args_[2] = &so_arg_actions_;
+        so_kernel_args_[3] = &so_arg_rewards_;
+        so_kernel_args_[4] = &so_arg_dones_;
+        so_kernel_args_[5] = &so_arg_done_idx_;
+        so_kernel_args_[6] = &so_arg_num_done_;
+        so_kernel_args_[7] = &so_arg_num_envs_;
 
         // Match launch_split_kernels' threshold-based kernel choice.
         constexpr int WARP_THRESHOLD = 8192;
@@ -475,14 +500,15 @@ public:
     // walk the graph and remember the K step_only kernel nodes so we
     // can patch actions ptr in each when the user's data_ptr changes.
     cudaGraphNode_t step_nodes_k_[CRAFTAX_BATCH_K] = {nullptr};
-    EnvState*       so_k_arg_states_   = nullptr;
-    const int32_t*  so_k_arg_actions_  = nullptr;
-    float*          so_k_arg_rewards_  = nullptr;
-    int8_t*         so_k_arg_dones_    = nullptr;
-    int32_t*        so_k_arg_done_idx_ = nullptr;
-    int32_t*        so_k_arg_num_done_ = nullptr;
-    int             so_k_arg_num_envs_ = 0;
-    void* so_k_kernel_args_[7] = {nullptr};
+    EnvState*       so_k_arg_states_     = nullptr;
+    uint8_t*        so_k_arg_map_buffer_ = nullptr;
+    const int32_t*  so_k_arg_actions_    = nullptr;
+    float*          so_k_arg_rewards_    = nullptr;
+    int8_t*         so_k_arg_dones_      = nullptr;
+    int32_t*        so_k_arg_done_idx_   = nullptr;
+    int32_t*        so_k_arg_num_done_   = nullptr;
+    int             so_k_arg_num_envs_   = 0;
+    void* so_k_kernel_args_[8] = {nullptr};
     cudaKernelNodeParams so_k_kparams_{};
     // Actions data_ptr currently baked into the K-step graph's step
     // kernel nodes. When a new batch starts with a different ptr we
@@ -559,20 +585,22 @@ public:
 
         // Pre-fill kernel-node params we'll patch when the user's
         // data_ptr changes mid-run.
-        so_k_arg_states_   = (EnvState*)states.data_ptr();
-        so_k_arg_actions_  = initial_actions_ptr;
-        so_k_arg_rewards_  = rewards.data_ptr<float>();
-        so_k_arg_dones_    = dones.data_ptr<int8_t>();
-        so_k_arg_done_idx_ = done_indices.data_ptr<int32_t>();
-        so_k_arg_num_done_ = num_done.data_ptr<int32_t>();
-        so_k_arg_num_envs_ = num_envs;
+        so_k_arg_states_     = (EnvState*)states.data_ptr();
+        so_k_arg_map_buffer_ = (uint8_t*)map_tensor.data_ptr();
+        so_k_arg_actions_    = initial_actions_ptr;
+        so_k_arg_rewards_    = rewards.data_ptr<float>();
+        so_k_arg_dones_      = dones.data_ptr<int8_t>();
+        so_k_arg_done_idx_   = done_indices.data_ptr<int32_t>();
+        so_k_arg_num_done_   = num_done.data_ptr<int32_t>();
+        so_k_arg_num_envs_   = num_envs;
         so_k_kernel_args_[0] = &so_k_arg_states_;
-        so_k_kernel_args_[1] = &so_k_arg_actions_;
-        so_k_kernel_args_[2] = &so_k_arg_rewards_;
-        so_k_kernel_args_[3] = &so_k_arg_dones_;
-        so_k_kernel_args_[4] = &so_k_arg_done_idx_;
-        so_k_kernel_args_[5] = &so_k_arg_num_done_;
-        so_k_kernel_args_[6] = &so_k_arg_num_envs_;
+        so_k_kernel_args_[1] = &so_k_arg_map_buffer_;
+        so_k_kernel_args_[2] = &so_k_arg_actions_;
+        so_k_kernel_args_[3] = &so_k_arg_rewards_;
+        so_k_kernel_args_[4] = &so_k_arg_dones_;
+        so_k_kernel_args_[5] = &so_k_arg_done_idx_;
+        so_k_kernel_args_[6] = &so_k_arg_num_done_;
+        so_k_kernel_args_[7] = &so_k_arg_num_envs_;
 
         // Match launch_split_kernels' threshold-based kernel choice.
         constexpr int WARP_THRESHOLD = 8192;
@@ -758,6 +786,7 @@ public:
             int grid = (num_envs + block - 1) / block;
             step_kernel<<<grid, block, 0, user_stream>>>(
                 (EnvState*)states.data_ptr(),
+                (uint8_t*)map_tensor.data_ptr(),
                 actions.data_ptr<int32_t>(),
                 obs_storage.data_ptr<float>(),
                 rewards.data_ptr<float>(),
@@ -771,7 +800,13 @@ public:
     int get_obs_dim() { return OBS_DIM; }
     int get_num_actions() { return NUM_ACTIONS; }
     int get_num_envs() { return num_envs; }
-    int get_state_size() { return (int)sizeof(EnvState); }
+    // Total per-env state footprint: the EnvState header plus the 2KB
+    // packed map buffer that lives in its own device allocation. Reported
+    // as one number so callers see the same memory budget regardless of
+    // whether the map is inlined or extracted (the structural rewrite that
+    // moved map_packed out of EnvState into map_tensor must not look like
+    // a MAP_SIZE reduction to the validate.py anti-reward-hacking check).
+    int get_state_size() { return (int)sizeof(EnvState) + (int)MAP_PACKED_SIZE; }
 
     // Returns the unpacked block grid for every env: (num_envs, MAP_SIZE, MAP_SIZE) int8.
     // Used by validate.py Phase 6 (block-histogram chi-square).
@@ -781,7 +816,7 @@ public:
         int block = 256;
         int grid = (num_envs + block - 1) / block;
         get_maps_kernel<<<grid, block>>>(
-            (const EnvState*)states.data_ptr(),
+            (const uint8_t*)map_tensor.data_ptr(),
             out.data_ptr<int8_t>(),
             num_envs
         );

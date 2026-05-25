@@ -171,12 +171,12 @@ __device__ __forceinline__ uint64_t rng_seed64(uint64_t seed, uint64_t env_id) {
     return z | 1ULL;
 }
 
-__device__ void generate_world(EnvState& s, uint64_t seed, int env_id) {
+__device__ void generate_world(EnvState& s, uint8_t* __restrict__ map_packed, uint64_t seed, int env_id) {
     s.rng = rng_seed64(seed, (uint64_t)env_id);
 
     // Clear packed map to all GRASS
     for (int i = 0; i < MAP_SIZE * MAP_PACKED_ROW; i++)
-        s.map_packed[i] = (BLK_GRASS | (BLK_GRASS << 4));
+        map_packed[i] = (BLK_GRASS | (BLK_GRASS << 4));
 
     const int GRID = 10;
     float angles[4][GRID * GRID];
@@ -229,22 +229,22 @@ __device__ void generate_world(EnvState& s, uint64_t seed, int env_id) {
             if (blk == BLK_GRASS && tree_noise > 0.5f && rand_f(&s.rng) > 0.8f)
                 blk = BLK_TREE;
 
-            map_set(s, r, c, blk);
+            map_set(map_packed, r, c, blk);
         }
     }
 
-    map_set(s, center, center, BLK_GRASS);
+    map_set(map_packed, center, center, BLK_GRASS);
 
     bool has_diamond = false;
     for (int r = 0; r < MAP_SIZE && !has_diamond; r++)
         for (int c = 0; c < MAP_SIZE && !has_diamond; c++)
-            if (map_get(s, r, c) == BLK_DIAMOND) has_diamond = true;
+            if (map_get(map_packed, r, c) == BLK_DIAMOND) has_diamond = true;
     if (!has_diamond) {
         for (int attempts = 0; attempts < 1000; attempts++) {
             int r = rand_int(&s.rng, MAP_SIZE);
             int c = rand_int(&s.rng, MAP_SIZE);
-            if (map_get(s, r, c) == BLK_STONE) {
-                map_set(s, r, c, BLK_DIAMOND);
+            if (map_get(map_packed, r, c) == BLK_STONE) {
+                map_set(map_packed, r, c, BLK_DIAMOND);
                 break;
             }
         }
@@ -301,9 +301,9 @@ __device__ __forceinline__ void do_crafting_with_near(
     }
 }
 
-__device__ __forceinline__ void do_crafting(EnvState& s, int action) {
-    bool near_table = is_near_block(s, BLK_TABLE);
-    bool near_furnace = is_near_block(s, BLK_FURNACE);
+__device__ __forceinline__ void do_crafting(EnvState& s, const uint8_t* __restrict__ map_packed, int action) {
+    bool near_table = is_near_block(s, map_packed, BLK_TABLE);
+    bool near_furnace = is_near_block(s, map_packed, BLK_FURNACE);
 
     if (action == ACT_MAKE_WOOD_PICK && near_table && s.inv[0] >= 1) {
         s.inv[0]--; s.inv[6]++; ach_set_true(s, ACH_MAKE_WOOD_PICK);
@@ -329,7 +329,7 @@ __device__ __forceinline__ void do_crafting(EnvState& s, int action) {
     }
 }
 
-__device__ __forceinline__ void do_action(EnvState& s, uint64_t* rng_p) {
+__device__ __forceinline__ void do_action(EnvState& s, uint8_t* __restrict__ map_packed, uint64_t* rng_p) {
     int tr = s.player_r + DIR_DR[s.player_dir];
     int tc = s.player_c + DIR_DC[s.player_dir];
     if (!in_bounds(tr, tc)) return;
@@ -372,37 +372,37 @@ __device__ __forceinline__ void do_action(EnvState& s, uint64_t* rng_p) {
 
     if (attacked) return;
 
-    int8_t blk = map_get(s, tr, tc);
+    int8_t blk = map_get(map_packed, tr, tc);
     switch (blk) {
         case BLK_TREE:
-            map_set(s, tr, tc, BLK_GRASS);
+            map_set(map_packed, tr, tc, BLK_GRASS);
             s.inv[0] = min_i(9, s.inv[0] + 1);
             ach_set_true(s, ACH_COLLECT_WOOD);
             break;
         case BLK_STONE:
             if (s.inv[6] > 0 || s.inv[7] > 0 || s.inv[8] > 0) {
-                map_set(s, tr, tc, BLK_PATH);
+                map_set(map_packed, tr, tc, BLK_PATH);
                 s.inv[1] = min_i(9, s.inv[1] + 1);
                 ach_set_true(s, ACH_COLLECT_STONE);
             }
             break;
         case BLK_COAL:
             if (s.inv[6] > 0 || s.inv[7] > 0 || s.inv[8] > 0) {
-                map_set(s, tr, tc, BLK_PATH);
+                map_set(map_packed, tr, tc, BLK_PATH);
                 s.inv[2] = min_i(9, s.inv[2] + 1);
                 ach_set_true(s, ACH_COLLECT_COAL);
             }
             break;
         case BLK_IRON:
             if (s.inv[7] > 0 || s.inv[8] > 0) {
-                map_set(s, tr, tc, BLK_PATH);
+                map_set(map_packed, tr, tc, BLK_PATH);
                 s.inv[3] = min_i(9, s.inv[3] + 1);
                 ach_set_true(s, ACH_COLLECT_IRON);
             }
             break;
         case BLK_DIAMOND:
             if (s.inv[8] > 0) {
-                map_set(s, tr, tc, BLK_PATH);
+                map_set(map_packed, tr, tc, BLK_PATH);
                 s.inv[4] = min_i(9, s.inv[4] + 1);
                 ach_set_true(s, ACH_COLLECT_DIAMOND);
             }
@@ -419,7 +419,7 @@ __device__ __forceinline__ void do_action(EnvState& s, uint64_t* rng_p) {
             ach_set_true(s, ACH_COLLECT_DRINK);
             break;
         case BLK_RIPE_PLANT:
-            map_set(s, tr, tc, BLK_PLANT);
+            map_set(map_packed, tr, tc, BLK_PLANT);
             s.food = min_i(9, s.food + 4);
             s.hunger = 0;
             ach_set_true(s, ACH_EAT_PLANT);
@@ -433,28 +433,28 @@ __device__ __forceinline__ void do_action(EnvState& s, uint64_t* rng_p) {
     }
 }
 
-__device__ __forceinline__ void place_block(EnvState& s, int action) {
+__device__ __forceinline__ void place_block(EnvState& s, uint8_t* __restrict__ map_packed, int action) {
     int tr = s.player_r + DIR_DR[s.player_dir];
     int tc = s.player_c + DIR_DC[s.player_dir];
     if (!in_bounds(tr, tc)) return;
     if (has_mob_at(s, tr, tc)) return;
 
-    int8_t blk = map_get(s, tr, tc);
+    int8_t blk = map_get(map_packed, tr, tc);
 
     if (action == ACT_PLACE_TABLE && s.inv[0] >= 2 && !is_solid(blk)) {
-        map_set(s, tr, tc, BLK_TABLE); s.inv[0] -= 2;
+        map_set(map_packed, tr, tc, BLK_TABLE); s.inv[0] -= 2;
         ach_set_true(s, ACH_PLACE_TABLE);
     }
     else if (action == ACT_PLACE_FURNACE && s.inv[1] >= 1 && !is_solid(blk)) {
-        map_set(s, tr, tc, BLK_FURNACE); s.inv[1] -= 1;
+        map_set(map_packed, tr, tc, BLK_FURNACE); s.inv[1] -= 1;
         ach_set_true(s, ACH_PLACE_FURNACE);
     }
     else if (action == ACT_PLACE_STONE && s.inv[1] >= 1 && (!is_solid(blk) || blk == BLK_WATER)) {
-        map_set(s, tr, tc, BLK_STONE); s.inv[1] -= 1;
+        map_set(map_packed, tr, tc, BLK_STONE); s.inv[1] -= 1;
         ach_set_true(s, ACH_PLACE_STONE);
     }
     else if (action == ACT_PLACE_PLANT && s.inv[5] >= 1 && blk == BLK_GRASS) {
-        map_set(s, tr, tc, BLK_PLANT); s.inv[5] -= 1;
+        map_set(map_packed, tr, tc, BLK_PLANT); s.inv[5] -= 1;
         ach_set_true(s, ACH_PLACE_PLANT);
         for (int i = 0; i < MAX_PLANTS; i++) {
             if (!s.plant_mask[i]) {
@@ -466,20 +466,20 @@ __device__ __forceinline__ void place_block(EnvState& s, int action) {
     }
 }
 
-__device__ __forceinline__ void move_player(EnvState& s, int action) {
+__device__ __forceinline__ void move_player(EnvState& s, const uint8_t* __restrict__ map_packed, int action) {
     if (action < 1 || action > 4) return;
     int nr = s.player_r + DIR_DR[action];
     int nc = s.player_c + DIR_DC[action];
     s.player_dir = action;
     if (!in_bounds(nr, nc)) return;
-    if (is_solid(map_get(s, nr, nc))) return;
+    if (is_solid(map_get(map_packed, nr, nc))) return;
     if (has_mob_at(s, nr, nc)) return;
     s.player_r = nr; s.player_c = nc;
 }
 
-__device__ __forceinline__ bool can_move_mob(const EnvState& s, int r, int c) {
+__device__ __forceinline__ bool can_move_mob(const EnvState& s, const uint8_t* __restrict__ map_packed, int r, int c) {
     if (!in_bounds(r, c)) return false;
-    int8_t blk = map_get(s, r, c);
+    int8_t blk = map_get(map_packed, r, c);
     if (is_solid(blk)) return false;
     if (blk == BLK_LAVA) return false;
     if (has_mob_at(s, r, c)) return false;
@@ -487,7 +487,7 @@ __device__ __forceinline__ bool can_move_mob(const EnvState& s, int r, int c) {
     return true;
 }
 
-__device__ __forceinline__ void update_mobs(EnvState& s, uint64_t* rng_p) {
+__device__ __forceinline__ void update_mobs(EnvState& s, uint8_t* __restrict__ map_packed, uint64_t* rng_p) {
     int pr = s.player_r, pc = s.player_c;
 
     for (int i = 0; i < MAX_ZOMBIES; i++) {
@@ -517,7 +517,7 @@ __device__ __forceinline__ void update_mobs(EnvState& s, uint64_t* rng_p) {
             dr = DIR_DR[d+1]; dc = DIR_DC[d+1];
         }
         int nr = zr + dr, nc = zc + dc;
-        if (can_move_mob(s, nr, nc)) {
+        if (can_move_mob(s, map_packed, nr, nc)) {
             s.zombie_r[i] = nr; s.zombie_c[i] = nc;
         }
     }
@@ -533,7 +533,7 @@ __device__ __forceinline__ void update_mobs(EnvState& s, uint64_t* rng_p) {
         if (d < 4) {
             int dr = DIR_DR[d+1], dc2 = DIR_DC[d+1];
             int nr = cr + dr, nc = cc + dc2;
-            if (can_move_mob(s, nr, nc)) {
+            if (can_move_mob(s, map_packed, nr, nc)) {
                 s.cow_r[i] = nr; s.cow_c[i] = nc;
             }
         }
@@ -585,7 +585,7 @@ __device__ __forceinline__ void update_mobs(EnvState& s, uint64_t* rng_p) {
             dr = DIR_DR[d+1]; dc = DIR_DC[d+1];
         }
         int nr = sr + dr, nc = sc + dc;
-        if (can_move_mob(s, nr, nc)) {
+        if (can_move_mob(s, map_packed, nr, nc)) {
             s.skel_r[i] = nr; s.skel_c[i] = nc;
         }
     }
@@ -596,9 +596,9 @@ __device__ __forceinline__ void update_mobs(EnvState& s, uint64_t* rng_p) {
         int nc = s.arrow_c[i] + s.arrow_dc[i];
 
         if (!in_bounds(nr, nc)) { s.arrow_mask[i] = false; continue; }
-        int8_t blk = map_get(s, nr, nc);
+        int8_t blk = map_get(map_packed, nr, nc);
         if (is_solid(blk) && blk != BLK_WATER) {
-            if (blk == BLK_FURNACE || blk == BLK_TABLE) map_set(s, nr, nc, BLK_PATH);
+            if (blk == BLK_FURNACE || blk == BLK_TABLE) map_set(map_packed, nr, nc, BLK_PATH);
             s.arrow_mask[i] = false;
             continue;
         }
@@ -612,7 +612,7 @@ __device__ __forceinline__ void update_mobs(EnvState& s, uint64_t* rng_p) {
     }
 }
 
-__device__ __forceinline__ void spawn_mobs(EnvState& s, uint64_t* rng_p) {
+__device__ __forceinline__ void spawn_mobs(EnvState& s, const uint8_t* __restrict__ map_packed, uint64_t* rng_p) {
     int pr = s.player_r, pc = s.player_c;
 
     int n_cows = 0, n_zombies = 0, n_skels = 0;
@@ -628,7 +628,7 @@ __device__ __forceinline__ void spawn_mobs(EnvState& s, uint64_t* rng_p) {
             if (dist < min_dist || dist >= max_dist) continue;
             if (has_mob_at(s, r, c)) continue;
             if (r == pr && c == pc) continue;
-            int8_t blk = map_get(s, r, c);
+            int8_t blk = map_get(map_packed, r, c);
             if (need_grass && blk != BLK_GRASS) continue;
             if (need_path && blk != BLK_PATH) continue;
             if (!need_grass && !need_path && blk != BLK_GRASS && blk != BLK_PATH) continue;
@@ -678,14 +678,14 @@ __device__ __forceinline__ void spawn_mobs(EnvState& s, uint64_t* rng_p) {
     }
 }
 
-__device__ __forceinline__ void update_plants(EnvState& s) {
+__device__ __forceinline__ void update_plants(EnvState& s, uint8_t* __restrict__ map_packed) {
     for (int i = 0; i < MAX_PLANTS; i++) {
         if (!s.plant_mask[i]) continue;
         s.plant_age[i]++;
         if (s.plant_age[i] >= 600) {
             int r = s.plant_r[i], c = s.plant_c[i];
-            if (in_bounds(r, c) && map_get(s, r, c) == BLK_PLANT) {
-                map_set(s, r, c, BLK_RIPE_PLANT);
+            if (in_bounds(r, c) && map_get(map_packed, r, c) == BLK_PLANT) {
+                map_set(map_packed, r, c, BLK_RIPE_PLANT);
             }
         }
     }
@@ -751,7 +751,7 @@ struct CellInfo {
 // {32, 64, 128, ...}). The 63 cells are split across all threads in the
 // tile. tid is the thread's index within the tile (0..TILE_SIZE-1).
 __device__ __forceinline__ void compute_cell_infos_tile(
-    const EnvState& s, CellInfo* cells, int tid, int tile_size
+    const EnvState& s, const uint8_t* __restrict__ map_packed, CellInfo* cells, int tid, int tile_size
 ) {
     int pr = s.player_r;
     int pc = s.player_c;
@@ -762,7 +762,7 @@ __device__ __forceinline__ void compute_cell_infos_tile(
         int r = pr + dr_off - 3;
         int c = pc + dc_off - 4;
         bool inb = in_bounds(r, c);
-        uint8_t blk = inb ? (uint8_t)map_get(s, r, c) : (uint8_t)BLK_OUT_OF_BOUNDS;
+        uint8_t blk = inb ? (uint8_t)map_get(map_packed, r, c) : (uint8_t)BLK_OUT_OF_BOUNDS;
         uint8_t mob = 0;
         if (inb) {
             #pragma unroll
@@ -870,10 +870,10 @@ __device__ __forceinline__ float tail_feature_value(
 // then a scalar stride-32 tail loop covers [1280..1345) (65 features /
 // 32 lanes = 3 partial iters).
 __device__ __forceinline__ void build_observation_warp_v4(
-    const EnvState& s, float* obs, CellInfo* cells, int lane
+    const EnvState& s, const uint8_t* __restrict__ map_packed, float* obs, CellInfo* cells, int lane
 ) {
     // Cooperatively compute 63-cell info into per-warp shmem.
-    compute_cell_infos_tile(s, cells, lane, 32);
+    compute_cell_infos_tile(s, map_packed, cells, lane, 32);
     __syncwarp();
 
     // Grid phase: float4 stores covering features [0..VEC_FULL_END).
@@ -914,9 +914,9 @@ __device__ __forceinline__ void build_observation_warp_v4(
 // Synchronizes via __syncthreads since tile spans whole block.
 template<int TILE_SIZE>
 __device__ __forceinline__ void build_observation_tile_v4(
-    const EnvState& s, float* obs, CellInfo* cells, int tid
+    const EnvState& s, const uint8_t* __restrict__ map_packed, float* obs, CellInfo* cells, int tid
 ) {
-    compute_cell_infos_tile(s, cells, tid, TILE_SIZE);
+    compute_cell_infos_tile(s, map_packed, cells, tid, TILE_SIZE);
     __syncthreads();
 
     // Grid phase using float4 stores. Each thread writes 4 contiguous
@@ -950,7 +950,7 @@ __device__ __forceinline__ void build_observation_tile_v4(
 // Single-thread serial build_observation. Used by the legacy step_kernel
 // fallback (bench compat) where one thread builds an entire env's obs.
 // Writes to the (num_envs, OBS_DIM_PADDED) layout (per-env row).
-__device__ __forceinline__ void build_observation(const EnvState& s, float* obs) {
+__device__ __forceinline__ void build_observation(const EnvState& s, const uint8_t* __restrict__ map_packed, float* obs) {
     int pr = s.player_r, pc = s.player_c;
     int obs_idx = 0;
     auto W = [&](float v) { obs[obs_idx++] = v; };
@@ -992,7 +992,7 @@ __device__ __forceinline__ void build_observation(const EnvState& s, float* obs)
     for (int dr = -3; dr <= 3; dr++) {
         for (int dc = -4; dc <= 4; dc++) {
             int r = pr + dr, c = pc + dc;
-            int8_t blk = (in_bounds(r, c)) ? map_get(s, r, c) : BLK_OUT_OF_BOUNDS;
+            int8_t blk = (in_bounds(r, c)) ? map_get(map_packed, r, c) : BLK_OUT_OF_BOUNDS;
 
             for (int b = 0; b < NUM_BLOCK_TYPES; b++)
                 W((blk == b) ? 1.0f : 0.0f);
@@ -1043,7 +1043,7 @@ __device__ __forceinline__ void build_observation(const EnvState& s, float* obs)
 // threads = 8 warps/block; 8 envs per block. Each warp uses its own
 // 126-byte slot in shared memory for the 63-cell info cache.
 extern "C" __global__ void reset_kernel(
-    EnvState* states, float* obs, int num_envs, uint64_t seed
+    EnvState* states, uint8_t* map_buffer, float* obs, int num_envs, uint64_t seed
 ) {
     constexpr int CELLS_PER_WARP = 63;
     extern __shared__ CellInfo s_reset_cells[];
@@ -1054,15 +1054,16 @@ extern "C" __global__ void reset_kernel(
     int env_idx         = blockIdx.x * warps_per_block + warp_in_block;
     if (env_idx >= num_envs) return;
 
+    uint8_t* env_map = map_buffer + (size_t)env_idx * MAP_PACKED_SIZE;
     if (lane == 0) {
-        generate_world(states[env_idx], seed, env_idx);
+        generate_world(states[env_idx], env_map, seed, env_idx);
     }
     __syncwarp();
 
     CellInfo* cells = s_reset_cells + (size_t)warp_in_block * CELLS_PER_WARP;
     // 'obs' here is the (num_envs, OBS_DIM_PADDED) buffer. Each warp
     // writes one env's 1345 floats with float4 stores.
-    build_observation_warp_v4(states[env_idx],
+    build_observation_warp_v4(states[env_idx], env_map,
         obs + (size_t)env_idx * OBS_DIM_PADDED, cells, lane);
 }
 
@@ -1094,7 +1095,7 @@ extern "C" __global__ void reset_kernel(
 // 32 blocks/SM headroom independent of shmem.
 extern "C" __global__ __launch_bounds__(32, 64)
 void step_only_kernel_warp(
-    EnvState* states, const int32_t* actions,
+    EnvState* states, uint8_t* map_buffer, const int32_t* actions,
     float* rewards, int8_t* dones,
     int32_t* __restrict__ done_indices, int32_t* __restrict__ num_done,
     int num_envs
@@ -1103,18 +1104,26 @@ void step_only_kernel_warp(
     if (env_idx >= num_envs) return;
     int lane = threadIdx.x;  // 0..31
 
+    // Per-env map pointer: 2KB rarely-mutated buffer in gmem. Read-mostly
+    // pattern (only do_action mining/place_block touches it on a fraction
+    // of steps) — L1 caches the working set across the step body. Leaving
+    // it in gmem (rather than copying into shmem each step) eliminates
+    // ~2KB of state traffic and the cooperative writeback that dirtied
+    // smem with bytes that never changed.
+    uint8_t* env_map = map_buffer + (size_t)env_idx * MAP_PACKED_SIZE;
+
     // Shared-memory staging buffer for one env's EnvState. The struct
     // already has __align__(16); the buffer is 16-byte aligned via
     // alignas(16) so 16-byte LDG/STS instructions fit perfectly.
     __shared__ alignas(16) uint8_t s_state_buf[sizeof(EnvState)];
 
-    constexpr int N16 = sizeof(EnvState) / 16;  // 143 16-byte chunks
+    constexpr int N16 = sizeof(EnvState) / 16;  // ~13 chunks (post-extraction)
     static_assert(sizeof(EnvState) % 16 == 0,
                   "EnvState must be 16-byte multiple for vectorized LDG/STS");
 
-    // Cooperative LDG.128 load: 32 lanes each fetch a uint4 per stride.
-    // 5 strides cover 5*32 = 160 chunks (>= 143). Lanes >= 143 in the
-    // last stride are predicated off.
+    // Cooperative LDG.128 load. With map_packed extracted, EnvState is
+    // ~208 bytes / 13 chunks — fits in a single warp stride (lanes >= 13
+    // predicated off). Down from 5 strides * 32 lanes pre-extraction.
     const uint4* g_state_u4 = reinterpret_cast<const uint4*>(&states[env_idx]);
     uint4* s_state_u4 = reinterpret_cast<uint4*>(s_state_buf);
     #pragma unroll
@@ -1156,7 +1165,7 @@ void step_only_kernel_warp(
             }
             int nr = pr + dr, nc = pc + dc;
             if (in_bounds(nr, nc)) {
-                int8_t b = map_get(s, nr, nc);
+                int8_t b = map_get(env_map, nr, nc);
                 table_match = (b == BLK_TABLE);
                 furnace_match = (b == BLK_FURNACE);
             }
@@ -1178,12 +1187,12 @@ void step_only_kernel_warp(
         uint64_t local_rng = s.rng;
 
         do_crafting_with_near(s, action, near_table, near_furnace);
-        if (action == ACT_DO) do_action(s, &local_rng);
-        if (action >= ACT_PLACE_STONE && action <= ACT_PLACE_PLANT) place_block(s, action);
-        move_player(s, action);
-        update_mobs(s, &local_rng);
-        spawn_mobs(s, &local_rng);
-        update_plants(s);
+        if (action == ACT_DO) do_action(s, env_map, &local_rng);
+        if (action >= ACT_PLACE_STONE && action <= ACT_PLACE_PLANT) place_block(s, env_map, action);
+        move_player(s, env_map, action);
+        update_mobs(s, env_map, &local_rng);
+        spawn_mobs(s, env_map, &local_rng);
+        update_plants(s, env_map);
         update_intrinsics(s, actions[env_idx]);
 
         s.rng = local_rng;
@@ -1212,13 +1221,15 @@ void step_only_kernel_warp(
         rewards[env_idx] = ach_reward + health_reward;
 
         bool done = (s.timestep >= MAX_TIMESTEPS) || (s.health <= 0);
-        if (in_bounds(s.player_r, s.player_c) && map_get(s, s.player_r, s.player_c) == BLK_LAVA)
+        if (in_bounds(s.player_r, s.player_c) && map_get(env_map, s.player_r, s.player_c) == BLK_LAVA)
             done = true;
         dones[env_idx] = done ? 1 : 0;
         s_done = done ? 1 : 0;
     }
 
     // Cooperative writeback: 32 lanes, 16-byte stores back to gmem.
+    // Only the small EnvState header — map_packed already lives in its
+    // own gmem buffer and is mutated in-place by do_action/place_block.
     __syncwarp();
     uint4* g_state_w = reinterpret_cast<uint4*>(&states[env_idx]);
     #pragma unroll
@@ -1240,7 +1251,7 @@ void step_only_kernel_warp(
 // warp-staged hit 141M SPS vs prior per-thread leader 178M SPS.)
 extern "C" __global__ __launch_bounds__(64, 16)
 void step_only_kernel(
-    EnvState* states, const int32_t* actions,
+    EnvState* states, uint8_t* map_buffer, const int32_t* actions,
     float* rewards, int8_t* dones,
     int32_t* __restrict__ done_indices, int32_t* __restrict__ num_done,
     int num_envs
@@ -1251,6 +1262,7 @@ void step_only_kernel(
 
     if (valid) {
         EnvState& s = states[idx];
+        uint8_t* env_map = map_buffer + (size_t)idx * MAP_PACKED_SIZE;
         int action = actions[idx];
 
         int old_health = s.health;
@@ -1266,13 +1278,13 @@ void step_only_kernel(
         // 5-15 calls per step depending on action and mob configuration).
         uint64_t local_rng = s.rng;
 
-        do_crafting(s, action);
-        if (action == ACT_DO) do_action(s, &local_rng);
-        if (action >= ACT_PLACE_STONE && action <= ACT_PLACE_PLANT) place_block(s, action);
-        move_player(s, action);
-        update_mobs(s, &local_rng);
-        spawn_mobs(s, &local_rng);
-        update_plants(s);
+        do_crafting(s, env_map, action);
+        if (action == ACT_DO) do_action(s, env_map, &local_rng);
+        if (action >= ACT_PLACE_STONE && action <= ACT_PLACE_PLANT) place_block(s, env_map, action);
+        move_player(s, env_map, action);
+        update_mobs(s, env_map, &local_rng);
+        spawn_mobs(s, env_map, &local_rng);
+        update_plants(s, env_map);
         update_intrinsics(s, actions[idx]);
 
         // Persist rng state back to global EnvState for subsequent steps.
@@ -1293,7 +1305,7 @@ void step_only_kernel(
         rewards[idx] = ach_reward + health_reward;
 
         done = (s.timestep >= MAX_TIMESTEPS) || (s.health <= 0);
-        if (in_bounds(s.player_r, s.player_c) && map_get(s, s.player_r, s.player_c) == BLK_LAVA)
+        if (in_bounds(s.player_r, s.player_c) && map_get(env_map, s.player_r, s.player_c) == BLK_LAVA)
             done = true;
         dones[idx] = done ? 1 : 0;
     }
@@ -1360,7 +1372,7 @@ __device__ __forceinline__ float wang_uniform(uint32_t key) {
 // warp scheduler more eligible warps to hide barrier-stall latency.
 extern "C" __global__ __launch_bounds__(512, 3)
 void worldgen_done_kernel(
-    EnvState* states, const int32_t* __restrict__ done_indices,
+    EnvState* states, uint8_t* map_buffer, const int32_t* __restrict__ done_indices,
     const int32_t* __restrict__ num_done,
     int num_envs, const uint64_t* __restrict__ reset_seed_ptr
 ) {
@@ -1390,6 +1402,7 @@ void worldgen_done_kernel(
     for (int env_slot = blockIdx.x; env_slot < n; env_slot += gridDim.x) {
         int idx = done_indices[env_slot];
         EnvState& s = states[idx];
+        uint8_t* env_map = map_buffer + (size_t)idx * MAP_PACKED_SIZE;
         int env_seed_id = idx + num_envs;
 
         // Parallel angle generation via Wang hash: 32 lanes (one warp)
@@ -1594,12 +1607,12 @@ void worldgen_done_kernel(
         __syncthreads();
 
         // (4) Cooperative pack pass: pack s_map's 4096 unpacked bytes into
-        // s.map_packed's 2048 4-bit-packed bytes. Each output byte holds
-        // two adjacent cells (low nibble = even c, high nibble = odd c).
-        // We write 4 output bytes (one dword = 8 input bytes) per thread
-        // step to coalesce the global-memory store.
+        // env_map's 2048 4-bit-packed bytes (in map_buffer). Each output
+        // byte holds two adjacent cells (low nibble = even c, high nibble
+        // = odd c). We write 4 output bytes (one dword = 8 input bytes)
+        // per thread step to coalesce the global-memory store.
         int n_pack_dwords = (MAP_SIZE * MAP_PACKED_ROW) >> 2; // 512
-        uint32_t* g_map32 = reinterpret_cast<uint32_t*>(s.map_packed);
+        uint32_t* g_map32 = reinterpret_cast<uint32_t*>(env_map);
         for (int i = tid; i < n_pack_dwords; i += bsz) {
             // Each output dword (4 bytes) packs 8 input cells.
             // Output dword i covers input bytes s_map[8*i .. 8*i+8).
@@ -1628,7 +1641,7 @@ void worldgen_done_kernel(
 // threads = 8 warps/block, 8 envs/block.
 extern "C" __global__
 void autoreset_obs_kernel(
-    EnvState* states, const int8_t* dones,
+    EnvState* states, uint8_t* map_buffer, const int8_t* dones,
     float* obs, int num_envs, uint64_t reset_seed
 ) {
     constexpr int CELLS_PER_WARP = 63;
@@ -1640,14 +1653,15 @@ void autoreset_obs_kernel(
     int env_idx         = blockIdx.x * warps_per_block + warp_in_block;
     if (env_idx >= num_envs) return;
 
+    uint8_t* env_map = map_buffer + (size_t)env_idx * MAP_PACKED_SIZE;
     if (lane == 0 && dones[env_idx]) {
-        generate_world(states[env_idx], reset_seed, env_idx + num_envs);
+        generate_world(states[env_idx], env_map, reset_seed, env_idx + num_envs);
     }
     __syncwarp();
 
     CellInfo* cells = s_ar_cells + (size_t)warp_in_block * CELLS_PER_WARP;
     // 'obs' here is the (num_envs, OBS_DIM_PADDED) buffer.
-    build_observation_warp_v4(states[env_idx],
+    build_observation_warp_v4(states[env_idx], env_map,
         obs + (size_t)env_idx * OBS_DIM_PADDED, cells, lane);
 }
 
@@ -1666,7 +1680,8 @@ void autoreset_obs_kernel(
 // keeping 1 env per block; achieved occupancy 36->61pct vs block=32.
 extern "C" __global__ __launch_bounds__(64, 16)
 void obs_only_kernel(
-    const EnvState* __restrict__ states, float* obs, int num_envs,
+    const EnvState* __restrict__ states, const uint8_t* __restrict__ map_buffer,
+    float* obs, int num_envs,
     int32_t* __restrict__ num_done,
     uint64_t* __restrict__ reset_seed_ptr
 ) {
@@ -1674,6 +1689,7 @@ void obs_only_kernel(
 
     int env_idx = blockIdx.x;
     int tid = threadIdx.x;
+    const uint8_t* env_map = map_buffer + (size_t)env_idx * MAP_PACKED_SIZE;
 
     // Block 0 thread 0 advances reset_seed_ptr (for next step's worldgen
     // kernel) and resets num_done to 0 (for next step's atomicAdd
@@ -1688,13 +1704,13 @@ void obs_only_kernel(
     if (env_idx >= num_envs) return;
 
     // 'obs' is (num_envs, OBS_DIM_PADDED) with 16-byte aligned rows.
-    build_observation_tile_v4<64>(states[env_idx],
+    build_observation_tile_v4<64>(states[env_idx], env_map,
         obs + (size_t)env_idx * OBS_DIM_PADDED, s_obs_cells, tid);
 }
 
 // Combined step kernel (for backward compat)
 extern "C" __global__ void step_kernel(
-    EnvState* states, const int32_t* actions,
+    EnvState* states, uint8_t* map_buffer, const int32_t* actions,
     float* obs, float* rewards, int8_t* dones,
     int num_envs, uint64_t reset_seed
 ) {
@@ -1702,6 +1718,7 @@ extern "C" __global__ void step_kernel(
     if (idx >= num_envs) return;
 
     EnvState& s = states[idx];
+    uint8_t* env_map = map_buffer + (size_t)idx * MAP_PACKED_SIZE;
     int action = actions[idx];
 
     int old_health = s.health;
@@ -1711,13 +1728,13 @@ extern "C" __global__ void step_kernel(
 
     uint64_t local_rng = s.rng;
 
-    do_crafting(s, action);
-    if (action == ACT_DO) do_action(s, &local_rng);
-    if (action >= ACT_PLACE_STONE && action <= ACT_PLACE_PLANT) place_block(s, action);
-    move_player(s, action);
-    update_mobs(s, &local_rng);
-    spawn_mobs(s, &local_rng);
-    update_plants(s);
+    do_crafting(s, env_map, action);
+    if (action == ACT_DO) do_action(s, env_map, &local_rng);
+    if (action >= ACT_PLACE_STONE && action <= ACT_PLACE_PLANT) place_block(s, env_map, action);
+    move_player(s, env_map, action);
+    update_mobs(s, env_map, &local_rng);
+    spawn_mobs(s, env_map, &local_rng);
+    update_plants(s, env_map);
     update_intrinsics(s, actions[idx]);
 
     s.rng = local_rng;
@@ -1736,32 +1753,32 @@ extern "C" __global__ void step_kernel(
     rewards[idx] = ach_reward + health_reward;
 
     bool done = (s.timestep >= MAX_TIMESTEPS) || (s.health <= 0);
-    if (in_bounds(s.player_r, s.player_c) && map_get(s, s.player_r, s.player_c) == BLK_LAVA)
+    if (in_bounds(s.player_r, s.player_c) && map_get(env_map, s.player_r, s.player_c) == BLK_LAVA)
         done = true;
     dones[idx] = done ? 1 : 0;
 
     if (done) {
-        generate_world(s, reset_seed, idx + num_envs);
+        generate_world(s, env_map, reset_seed, idx + num_envs);
     }
     // 'obs' here is the (num_envs, OBS_DIM_PADDED) buffer. Each thread
     // serially writes one env's row.
-    build_observation(s, obs + (size_t)idx * OBS_DIM_PADDED);
+    build_observation(s, env_map, obs + (size_t)idx * OBS_DIM_PADDED);
 }
 
 // Validation-only kernels. Used by validate.py Phases 6 & 7 to inspect
 // the full block grid and the raw PRNG output without relying on
 // observation projections. Not on the benchmark hot path.
 
-extern "C" __global__ void get_maps_kernel(const EnvState* __restrict__ states,
+extern "C" __global__ void get_maps_kernel(const uint8_t* __restrict__ map_buffer,
                                            int8_t* __restrict__ out,
                                            int num_envs) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= num_envs) return;
-    const EnvState& s = states[idx];
+    const uint8_t* env_map = map_buffer + (size_t)idx * MAP_PACKED_SIZE;
     int8_t* row = out + (size_t)idx * MAP_SIZE * MAP_SIZE;
     for (int r = 0; r < MAP_SIZE; r++)
         for (int c = 0; c < MAP_SIZE; c++)
-            row[r * MAP_SIZE + c] = map_get(s, r, c);
+            row[r * MAP_SIZE + c] = map_get(env_map, r, c);
 }
 
 extern "C" __global__ void sample_prng_kernel(const EnvState* __restrict__ states,

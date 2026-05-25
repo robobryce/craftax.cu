@@ -107,10 +107,28 @@ __constant__ int DIR_DC[5] = {0, -1, 1, 0, 0};
 // ============================================================
 // Game State (per environment) -- packed for minimal size
 // ============================================================
+//
+// EnvState is the small "header" of per-env state — everything except
+// the 2KB packed map. The map_packed bytes live in a separate device
+// buffer (`uint8_t map_buffer[num_envs][MAP_PACKED_SIZE]`, indexed by
+// env_id). Decoupling rationale:
+//   - 2KB map dominated 88pct of EnvState size (2256B total). Cooperative
+//     LDG.128 state loads in step_only_kernel_warp's prologue went from
+//     5 strides of 32 lanes to ~1 stride.
+//   - Map is rarely mutated: only do_action mining/place_block (~1 cell/
+//     step in expectation) — read-mostly pattern that benefits from L1/L2
+//     residency more than from being staged through smem on every step.
+//   - The warp-staged kernel now copies only ~208B of EnvState to shmem
+//     and reads the map directly from gmem (cached in L1). Mutations
+//     write through to gmem rather than dirtying smem and then needing
+//     a coalesced writeback.
+//
+// Helpers `map_get(s, ptr, r, c)` and `map_set(s, ptr, r, c, val)` take
+// the per-env map pointer as their second argument; the EnvState ref
+// remains as the first argument for backward compatibility with helpers
+// that read non-map fields (in_bounds is computed against MAP_SIZE).
+// ============================================================
 struct __align__(16) EnvState {
-    // Packed 4-bit map: map[r][c] stored as map_packed[r * 32 + c/2], nibble c%2
-    uint8_t map_packed[MAP_SIZE * MAP_PACKED_ROW];  // 2048 bytes (was 4096)
-
     // Player
     int16_t player_r, player_c;
     int8_t player_dir; // 1=LEFT,2=RIGHT,3=UP,4=DOWN
@@ -178,20 +196,26 @@ __device__ __forceinline__ void ach_set_true(EnvState& s, int i) {
 
 // ============================================================
 // Packed map accessors
+//
+// `map_packed` points at the per-env 2048-byte map buffer
+// (map_buffer + env_id * MAP_PACKED_SIZE). The accessors take a raw
+// pointer rather than indirecting through EnvState because the map
+// lives in its own gmem allocation and the read-mostly access pattern
+// benefits from being treated as a separate L1-cacheable stream.
 // ============================================================
-__device__ __forceinline__ int8_t map_get(const EnvState& s, int r, int c) {
+__device__ __forceinline__ int8_t map_get(const uint8_t* __restrict__ map_packed, int r, int c) {
     int idx = r * MAP_PACKED_ROW + (c >> 1);
-    uint8_t byte = s.map_packed[idx];
+    uint8_t byte = map_packed[idx];
     return (c & 1) ? (byte >> 4) : (byte & 0x0F);
 }
 
-__device__ __forceinline__ void map_set(EnvState& s, int r, int c, int8_t val) {
+__device__ __forceinline__ void map_set(uint8_t* __restrict__ map_packed, int r, int c, int8_t val) {
     int idx = r * MAP_PACKED_ROW + (c >> 1);
-    uint8_t byte = s.map_packed[idx];
+    uint8_t byte = map_packed[idx];
     if (c & 1)
-        s.map_packed[idx] = (byte & 0x0F) | ((val & 0x0F) << 4);
+        map_packed[idx] = (byte & 0x0F) | ((val & 0x0F) << 4);
     else
-        s.map_packed[idx] = (byte & 0xF0) | (val & 0x0F);
+        map_packed[idx] = (byte & 0xF0) | (val & 0x0F);
 }
 
 // ============================================================
@@ -262,13 +286,13 @@ __device__ __forceinline__ bool has_mob_at(const EnvState& s, int r, int c) {
 }
 
 // Check if any of 8 neighbors contains a specific block type
-__device__ bool is_near_block(const EnvState& s, int8_t blk_type) {
+__device__ bool is_near_block(const EnvState& s, const uint8_t* __restrict__ map_packed, int8_t blk_type) {
     int pr = s.player_r, pc = s.player_c;
     const int dr8[8] = {0, 0, -1, 1, -1, -1, 1, 1};
     const int dc8[8] = {-1, 1, 0, 0, -1, 1, -1, 1};
     for (int i = 0; i < 8; i++) {
         int nr = pr + dr8[i], nc = pc + dc8[i];
-        if (in_bounds(nr, nc) && map_get(s, nr, nc) == blk_type) return true;
+        if (in_bounds(nr, nc) && map_get(map_packed, nr, nc) == blk_type) return true;
     }
     return false;
 }

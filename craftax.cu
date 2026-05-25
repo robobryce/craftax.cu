@@ -256,7 +256,7 @@ __device__ void generate_world(EnvState& s, uint8_t* __restrict__ map_packed, ui
     s.health = 9; s.food = 9; s.drink = 9; s.energy = 9;
     s.recover = 0; s.hunger = 0; s.thirst = 0; s.fatigue = 0;
 
-    for (int i = 0; i < NUM_INVENTORY; i++) s.inv[i] = 0;
+    s.inv = 0;
 
     for (int i = 0; i < MAX_ZOMBIES; i++) { s.zombie_hpcd[i] = 0; }
     for (int i = 0; i < MAX_COWS; i++) { s.cow_hp[i] = 0; }
@@ -277,27 +277,27 @@ __device__ void generate_world(EnvState& s, uint8_t* __restrict__ map_packed, ui
 // near_furnace flags so lane 0 doesn't re-scan 8 neighbors twice serially.
 __device__ __forceinline__ void do_crafting_with_near(
     EnvState& s, int action, bool near_table, bool near_furnace) {
-    if (action == ACT_MAKE_WOOD_PICK && near_table && s.inv[0] >= 1) {
-        s.inv[0]--; s.inv[6]++; ach_set_true(s, ACH_MAKE_WOOD_PICK);
+    if (action == ACT_MAKE_WOOD_PICK && near_table && inv_get(s, 0) >= 1) {
+        inv_dec(s, 0); inv_inc(s, 6); ach_set_true(s, ACH_MAKE_WOOD_PICK);
     }
-    if (action == ACT_MAKE_STONE_PICK && near_table && s.inv[0] >= 1 && s.inv[1] >= 1) {
-        s.inv[0]--; s.inv[1]--; s.inv[7]++; ach_set_true(s, ACH_MAKE_STONE_PICK);
+    if (action == ACT_MAKE_STONE_PICK && near_table && inv_get(s, 0) >= 1 && inv_get(s, 1) >= 1) {
+        inv_dec(s, 0); inv_dec(s, 1); inv_inc(s, 7); ach_set_true(s, ACH_MAKE_STONE_PICK);
     }
     if (action == ACT_MAKE_IRON_PICK && near_table && near_furnace &&
-        s.inv[0] >= 1 && s.inv[1] >= 1 && s.inv[3] >= 1 && s.inv[2] >= 1) {
-        s.inv[0]--; s.inv[1]--; s.inv[3]--; s.inv[2]--;
-        s.inv[8]++; ach_set_true(s, ACH_MAKE_IRON_PICK);
+        inv_get(s, 0) >= 1 && inv_get(s, 1) >= 1 && inv_get(s, 3) >= 1 && inv_get(s, 2) >= 1) {
+        inv_dec(s, 0); inv_dec(s, 1); inv_dec(s, 3); inv_dec(s, 2);
+        inv_inc(s, 8); ach_set_true(s, ACH_MAKE_IRON_PICK);
     }
-    if (action == ACT_MAKE_WOOD_SWORD && near_table && s.inv[0] >= 1) {
-        s.inv[0]--; s.inv[9]++; ach_set_true(s, ACH_MAKE_WOOD_SWORD);
+    if (action == ACT_MAKE_WOOD_SWORD && near_table && inv_get(s, 0) >= 1) {
+        inv_dec(s, 0); inv_inc(s, 9); ach_set_true(s, ACH_MAKE_WOOD_SWORD);
     }
-    if (action == ACT_MAKE_STONE_SWORD && near_table && s.inv[0] >= 1 && s.inv[1] >= 1) {
-        s.inv[0]--; s.inv[1]--; s.inv[10]++; ach_set_true(s, ACH_MAKE_STONE_SWORD);
+    if (action == ACT_MAKE_STONE_SWORD && near_table && inv_get(s, 0) >= 1 && inv_get(s, 1) >= 1) {
+        inv_dec(s, 0); inv_dec(s, 1); inv_inc(s, 10); ach_set_true(s, ACH_MAKE_STONE_SWORD);
     }
     if (action == ACT_MAKE_IRON_SWORD && near_table && near_furnace &&
-        s.inv[0] >= 1 && s.inv[1] >= 1 && s.inv[3] >= 1 && s.inv[2] >= 1) {
-        s.inv[0]--; s.inv[1]--; s.inv[3]--; s.inv[2]--;
-        s.inv[11]++; ach_set_true(s, ACH_MAKE_IRON_SWORD);
+        inv_get(s, 0) >= 1 && inv_get(s, 1) >= 1 && inv_get(s, 3) >= 1 && inv_get(s, 2) >= 1) {
+        inv_dec(s, 0); inv_dec(s, 1); inv_dec(s, 3); inv_dec(s, 2);
+        inv_inc(s, 11); ach_set_true(s, ACH_MAKE_IRON_SWORD);
     }
 }
 
@@ -305,27 +305,27 @@ __device__ __forceinline__ void do_crafting(EnvState& s, const uint8_t* __restri
     bool near_table = is_near_block(s, map_packed, BLK_TABLE);
     bool near_furnace = is_near_block(s, map_packed, BLK_FURNACE);
 
-    if (action == ACT_MAKE_WOOD_PICK && near_table && s.inv[0] >= 1) {
-        s.inv[0]--; s.inv[6]++; ach_set_true(s, ACH_MAKE_WOOD_PICK);
+    if (action == ACT_MAKE_WOOD_PICK && near_table && inv_get(s, 0) >= 1) {
+        inv_dec(s, 0); inv_inc(s, 6); ach_set_true(s, ACH_MAKE_WOOD_PICK);
     }
-    if (action == ACT_MAKE_STONE_PICK && near_table && s.inv[0] >= 1 && s.inv[1] >= 1) {
-        s.inv[0]--; s.inv[1]--; s.inv[7]++; ach_set_true(s, ACH_MAKE_STONE_PICK);
+    if (action == ACT_MAKE_STONE_PICK && near_table && inv_get(s, 0) >= 1 && inv_get(s, 1) >= 1) {
+        inv_dec(s, 0); inv_dec(s, 1); inv_inc(s, 7); ach_set_true(s, ACH_MAKE_STONE_PICK);
     }
     if (action == ACT_MAKE_IRON_PICK && near_table && near_furnace &&
-        s.inv[0] >= 1 && s.inv[1] >= 1 && s.inv[3] >= 1 && s.inv[2] >= 1) {
-        s.inv[0]--; s.inv[1]--; s.inv[3]--; s.inv[2]--;
-        s.inv[8]++; ach_set_true(s, ACH_MAKE_IRON_PICK);
+        inv_get(s, 0) >= 1 && inv_get(s, 1) >= 1 && inv_get(s, 3) >= 1 && inv_get(s, 2) >= 1) {
+        inv_dec(s, 0); inv_dec(s, 1); inv_dec(s, 3); inv_dec(s, 2);
+        inv_inc(s, 8); ach_set_true(s, ACH_MAKE_IRON_PICK);
     }
-    if (action == ACT_MAKE_WOOD_SWORD && near_table && s.inv[0] >= 1) {
-        s.inv[0]--; s.inv[9]++; ach_set_true(s, ACH_MAKE_WOOD_SWORD);
+    if (action == ACT_MAKE_WOOD_SWORD && near_table && inv_get(s, 0) >= 1) {
+        inv_dec(s, 0); inv_inc(s, 9); ach_set_true(s, ACH_MAKE_WOOD_SWORD);
     }
-    if (action == ACT_MAKE_STONE_SWORD && near_table && s.inv[0] >= 1 && s.inv[1] >= 1) {
-        s.inv[0]--; s.inv[1]--; s.inv[10]++; ach_set_true(s, ACH_MAKE_STONE_SWORD);
+    if (action == ACT_MAKE_STONE_SWORD && near_table && inv_get(s, 0) >= 1 && inv_get(s, 1) >= 1) {
+        inv_dec(s, 0); inv_dec(s, 1); inv_inc(s, 10); ach_set_true(s, ACH_MAKE_STONE_SWORD);
     }
     if (action == ACT_MAKE_IRON_SWORD && near_table && near_furnace &&
-        s.inv[0] >= 1 && s.inv[1] >= 1 && s.inv[3] >= 1 && s.inv[2] >= 1) {
-        s.inv[0]--; s.inv[1]--; s.inv[3]--; s.inv[2]--;
-        s.inv[11]++; ach_set_true(s, ACH_MAKE_IRON_SWORD);
+        inv_get(s, 0) >= 1 && inv_get(s, 1) >= 1 && inv_get(s, 3) >= 1 && inv_get(s, 2) >= 1) {
+        inv_dec(s, 0); inv_dec(s, 1); inv_dec(s, 3); inv_dec(s, 2);
+        inv_inc(s, 11); ach_set_true(s, ACH_MAKE_IRON_SWORD);
     }
 }
 
@@ -377,40 +377,40 @@ __device__ __forceinline__ void do_action(EnvState& s, uint8_t* __restrict__ map
     switch (blk) {
         case BLK_TREE:
             map_set(map_packed, tr, tc, BLK_GRASS);
-            s.inv[0] = min_i(9, s.inv[0] + 1);
+            inv_inc_clamp(s, 0, 9);
             ach_set_true(s, ACH_COLLECT_WOOD);
             break;
         case BLK_STONE:
-            if (s.inv[6] > 0 || s.inv[7] > 0 || s.inv[8] > 0) {
+            if (inv_get(s, 6) > 0 || inv_get(s, 7) > 0 || inv_get(s, 8) > 0) {
                 map_set(map_packed, tr, tc, BLK_PATH);
-                s.inv[1] = min_i(9, s.inv[1] + 1);
+                inv_inc_clamp(s, 1, 9);
                 ach_set_true(s, ACH_COLLECT_STONE);
             }
             break;
         case BLK_COAL:
-            if (s.inv[6] > 0 || s.inv[7] > 0 || s.inv[8] > 0) {
+            if (inv_get(s, 6) > 0 || inv_get(s, 7) > 0 || inv_get(s, 8) > 0) {
                 map_set(map_packed, tr, tc, BLK_PATH);
-                s.inv[2] = min_i(9, s.inv[2] + 1);
+                inv_inc_clamp(s, 2, 9);
                 ach_set_true(s, ACH_COLLECT_COAL);
             }
             break;
         case BLK_IRON:
-            if (s.inv[7] > 0 || s.inv[8] > 0) {
+            if (inv_get(s, 7) > 0 || inv_get(s, 8) > 0) {
                 map_set(map_packed, tr, tc, BLK_PATH);
-                s.inv[3] = min_i(9, s.inv[3] + 1);
+                inv_inc_clamp(s, 3, 9);
                 ach_set_true(s, ACH_COLLECT_IRON);
             }
             break;
         case BLK_DIAMOND:
-            if (s.inv[8] > 0) {
+            if (inv_get(s, 8) > 0) {
                 map_set(map_packed, tr, tc, BLK_PATH);
-                s.inv[4] = min_i(9, s.inv[4] + 1);
+                inv_inc_clamp(s, 4, 9);
                 ach_set_true(s, ACH_COLLECT_DIAMOND);
             }
             break;
         case BLK_GRASS:
             if (rand_f(rng_p) < 0.1f) {
-                s.inv[5] = min_i(9, s.inv[5] + 1);
+                inv_inc_clamp(s, 5, 9);
                 ach_set_true(s, ACH_COLLECT_SAPLING);
             }
             break;
@@ -443,20 +443,20 @@ __device__ __forceinline__ void place_block(EnvState& s, uint8_t* __restrict__ m
 
     int8_t blk = map_get(map_packed, tr, tc);
 
-    if (action == ACT_PLACE_TABLE && s.inv[0] >= 2 && !is_solid(blk)) {
-        map_set(map_packed, tr, tc, BLK_TABLE); s.inv[0] -= 2;
+    if (action == ACT_PLACE_TABLE && inv_get(s, 0) >= 2 && !is_solid(blk)) {
+        map_set(map_packed, tr, tc, BLK_TABLE); inv_set(s, 0, inv_get(s, 0) - 2);
         ach_set_true(s, ACH_PLACE_TABLE);
     }
-    else if (action == ACT_PLACE_FURNACE && s.inv[1] >= 1 && !is_solid(blk)) {
-        map_set(map_packed, tr, tc, BLK_FURNACE); s.inv[1] -= 1;
+    else if (action == ACT_PLACE_FURNACE && inv_get(s, 1) >= 1 && !is_solid(blk)) {
+        map_set(map_packed, tr, tc, BLK_FURNACE); inv_dec(s, 1);
         ach_set_true(s, ACH_PLACE_FURNACE);
     }
-    else if (action == ACT_PLACE_STONE && s.inv[1] >= 1 && (!is_solid(blk) || blk == BLK_WATER)) {
-        map_set(map_packed, tr, tc, BLK_STONE); s.inv[1] -= 1;
+    else if (action == ACT_PLACE_STONE && inv_get(s, 1) >= 1 && (!is_solid(blk) || blk == BLK_WATER)) {
+        map_set(map_packed, tr, tc, BLK_STONE); inv_dec(s, 1);
         ach_set_true(s, ACH_PLACE_STONE);
     }
-    else if (action == ACT_PLACE_PLANT && s.inv[5] >= 1 && blk == BLK_GRASS) {
-        map_set(map_packed, tr, tc, BLK_PLANT); s.inv[5] -= 1;
+    else if (action == ACT_PLACE_PLANT && inv_get(s, 5) >= 1 && blk == BLK_GRASS) {
+        map_set(map_packed, tr, tc, BLK_PLANT); inv_dec(s, 5);
         ach_set_true(s, ACH_PLACE_PLANT);
         for (int i = 0; i < MAX_PLANTS; i++) {
             if (!plant_mask_get(s, i)) {
@@ -807,7 +807,7 @@ __device__ __forceinline__ float build_observation_value_cached(
             return ((info.mob_mask >> mob_ch) & 1u) ? 1.0f : 0.0f;
         }
     } else if (i < OBS_INTR_OFF) {
-        return (float)s.inv[i - OBS_INV_OFF] / 10.0f;
+        return (float)inv_get(s, i - OBS_INV_OFF) / 10.0f;
     } else if (i < OBS_DIR_OFF) {
         int t = i - OBS_INTR_OFF;
         int8_t v;
@@ -850,7 +850,7 @@ __device__ __forceinline__ float tail_feature_value(
     const EnvState& s, int i
 ) {
     if (i < OBS_INTR_OFF) {
-        return (float)s.inv[i - OBS_INV_OFF] / 10.0f;
+        return (float)inv_get(s, i - OBS_INV_OFF) / 10.0f;
     } else if (i < OBS_DIR_OFF) {
         int t = i - OBS_INTR_OFF;
         int8_t v;
@@ -1028,7 +1028,7 @@ __device__ __forceinline__ void build_observation(const EnvState& s, const uint8
     }
 
     for (int i = 0; i < NUM_INVENTORY; i++)
-        W((float)s.inv[i] / 10.0f);
+        W((float)inv_get(s, i) / 10.0f);
 
     W((float)s.health / 10.0f);
     W((float)s.food / 10.0f);
@@ -1218,11 +1218,9 @@ void step_only_kernel_warp(
     }
     __syncwarp();
 
-    // Parallel post-step work: lanes 0..11 each clamp one inventory slot.
-    if (lane < NUM_INVENTORY) {
-        int8_t v = s.inv[lane];
-        s.inv[lane] = (v < 0) ? 0 : (v > 9 ? 9 : v);
-    }
+    // Inventory clamping is no longer needed: with the nibble-packed
+    // uint64 inv field, every `inv_dec` is guarded by an `inv_get >= 1`
+    // check upstream, so values stay in [0, 9] by construction.
 
     // Read new achievements bitmask directly from shmem-staged struct.
     // (Previously: lanes 0..21 each read one bool then warp-reduce-or.
@@ -1355,8 +1353,8 @@ void step_only_kernel(
         // Persist rng state back to global EnvState for subsequent steps.
         s.rng = local_rng;
 
-        for (int i = 0; i < NUM_INVENTORY; i++)
-            s.inv[i] = clamp_i(s.inv[i], 0, 9);
+        // Inventory clamping is no longer needed: nibble-packed inv values
+        // stay in [0, 9] by construction (every inv_dec is guarded).
 
         s.timestep++;
         float t_frac = fmodf((float)s.timestep / (float)DAY_LENGTH, 1.0f) + 0.3f;
@@ -1677,11 +1675,12 @@ void worldgen_done_kernel_impl(
             s.recover = 0; s.hunger = 0; s.thirst = 0; s.fatigue = 0;
             s.timestep = 0;
             s.light_level = 1.0f;
+            // Inventory is now a single uint64 with 12 nibbles — zero in one shot.
+            s.inv = 0;
         }
 
-        // Parallelize the bulk inventory/mob/plant/achievement zero-init
-        // across the whole block.
-        if (tid >= 1 && tid <= NUM_INVENTORY) s.inv[tid - 1] = 0;
+        // Parallelize the bulk mob/plant/achievement zero-init across the
+        // whole block. Inventory is already zeroed in the tid==32 block above.
         if (tid >= 1 && tid <= MAX_ZOMBIES) {
             int i = tid - 1;
             s.zombie_hpcd[i] = 0;
@@ -1864,8 +1863,8 @@ extern "C" __global__ void step_kernel(
 
     s.rng = local_rng;
 
-    for (int i = 0; i < NUM_INVENTORY; i++)
-        s.inv[i] = clamp_i(s.inv[i], 0, 9);
+    // Inventory clamping is no longer needed: nibble-packed inv values
+    // stay in [0, 9] by construction (every inv_dec is guarded).
 
     s.timestep++;
     float t_frac = fmodf((float)s.timestep / (float)DAY_LENGTH, 1.0f) + 0.3f;

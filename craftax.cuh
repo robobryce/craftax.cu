@@ -135,10 +135,17 @@ struct __align__(16) EnvState {
     // - All uint8 arrays consolidated at the end (no padding between them).
     // - 8-byte rng last (naturally aligned at multiple-of-8 offset).
 
-    // ===== 4-byte aligned scalars (all packed contiguously) =====
+    // ===== 8-byte aligned scalars (placed first) =====
     // RNG: tiny xorshift64* state (8 bytes).
     uint64_t rng;
 
+    // Inventory: 12 nibbles packed into a uint64_t.
+    // wood,stone,coal,iron,diamond,sapling are 0..9 (4 bits each).
+    // wpick,spick,ipick,wsword,ssword,isword are 0..1 (1 bit, but stored as a nibble for uniformity).
+    // Slot i occupies bits [i*4 : i*4+4].
+    uint64_t inv;
+
+    // ===== 4-byte aligned scalars (all packed contiguously) =====
     // Packed alive-flags bitmask: bits 0-20 are mob/plant masks; bits 21-23
     // are player_dir (1..4); bit 24 is is_sleeping.
     uint32_t mob_plant_bm;
@@ -172,9 +179,6 @@ struct __align__(16) EnvState {
     uint8_t player_r, player_c;
     int8_t health, food, drink, energy;
 
-    // Inventory
-    int8_t inv[NUM_INVENTORY]; // wood,stone,coal,iron,diamond,sapling,wpick,spick,ipick,wsword,ssword,isword
-
     // hp/cd values fit in 4 bits — packed into uint8 nibble pairs.
     uint8_t zombie_hpcd[MAX_ZOMBIES];
     uint8_t cow_hp[MAX_COWS];
@@ -191,6 +195,30 @@ __device__ __forceinline__ bool ach_get(const EnvState& s, int i) {
 }
 __device__ __forceinline__ void ach_set_true(EnvState& s, int i) {
     s.achievements_bm |= (1u << i);
+}
+
+// ============================================================
+// Packed inventory accessors. Slot i occupies bits [i*4 : i*4+4] of
+// `s.inv` (uint64_t). All values fit in [0, 9].
+// ============================================================
+__device__ __forceinline__ int inv_get(const EnvState& s, int i) {
+    return (int)((s.inv >> (i * 4)) & 0xFu);
+}
+__device__ __forceinline__ void inv_set(EnvState& s, int i, int v) {
+    uint64_t mask = ~((uint64_t)0xFu << (i * 4));
+    s.inv = (s.inv & mask) | ((uint64_t)(v & 0xFu) << (i * 4));
+}
+// inv_inc, inv_dec assume the new value still fits in 0..15.
+__device__ __forceinline__ void inv_inc(EnvState& s, int i) {
+    s.inv += ((uint64_t)1u << (i * 4));
+}
+__device__ __forceinline__ void inv_dec(EnvState& s, int i) {
+    s.inv -= ((uint64_t)1u << (i * 4));
+}
+// Increment slot i by 1, capped at max_v (typically 9).
+__device__ __forceinline__ void inv_inc_clamp(EnvState& s, int i, int max_v) {
+    int v = inv_get(s, i);
+    if (v < max_v) inv_inc(s, i);
 }
 
 // ============================================================
@@ -426,8 +454,8 @@ __device__ bool is_near_block(const EnvState& s, const uint8_t* __restrict__ map
 
 // Get sword damage
 __device__ __forceinline__ int get_damage(const EnvState& s) {
-    if (s.inv[11] > 0) return 5; // iron sword
-    if (s.inv[10] > 0) return 3; // stone sword
-    if (s.inv[9] > 0)  return 2; // wood sword
+    if (inv_get(s, 11) > 0) return 5; // iron sword
+    if (inv_get(s, 10) > 0) return 3; // stone sword
+    if (inv_get(s, 9) > 0)  return 2; // wood sword
     return 1;
 }

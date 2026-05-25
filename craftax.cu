@@ -753,10 +753,15 @@ __device__ __forceinline__ void update_mobs_warp(
     constexpr uint32_t COW_MASK_ALL    = ((1u << MAX_COWS)    - 1u) << COW_MASK_BIT_OFFSET;
     constexpr uint32_t SKEL_MASK_ALL   = ((1u << MAX_SKELETONS) - 1u) << SKEL_MASK_BIT_OFFSET;
     constexpr uint32_t ARROW_MASK_ALL  = ((1u << MAX_ARROWS)  - 1u) << ARROW_MASK_BIT_OFFSET;
-    (void)ARROW_MASK_ALL;
+    constexpr uint32_t ALL_MOBS_MASK = ZOMBIE_MASK_ALL | COW_MASK_ALL | SKEL_MASK_ALL | ARROW_MASK_ALL;
+
+    uint32_t bm = s.mob_plant_bm;
+
+    // Fast path: no mobs at all — skip the entire cooperative phase.
+    // Common in early-game steps before any mob spawns.
+    if ((bm & ALL_MOBS_MASK) == 0) return;
 
     int pr = s.player_r, pc = s.player_c;
-    uint32_t bm = s.mob_plant_bm;
 
     // Per-lane independent RNG (initialized lazily; used by lanes that
     // have work). Seeded via splitmix from env RNG + lane index.
@@ -894,32 +899,12 @@ __device__ __forceinline__ void update_mobs_warp(
     // Reduce mask_set/mask_clr/health/sleep across the warp before the
     // serial arrow-fire block. Lane 0 needs the latest mob_plant_bm
     // value to find a free arrow slot.
-    health_delta = health_delta + __shfl_xor_sync(0xffffffff, health_delta, 16);
-    health_delta = health_delta + __shfl_xor_sync(0xffffffff, health_delta, 8);
-    health_delta = health_delta + __shfl_xor_sync(0xffffffff, health_delta, 4);
-    health_delta = health_delta + __shfl_xor_sync(0xffffffff, health_delta, 2);
-    health_delta = health_delta + __shfl_xor_sync(0xffffffff, health_delta, 1);
-
+    // Hopper sm_80+ exposes single-instruction warp reductions
+    // (__reduce_*_sync) that are faster than the 5-stage shfl_xor chain.
+    health_delta = (int)__reduce_add_sync(0xffffffff, (uint32_t)health_delta);
     bool sleep_clear_any = __any_sync(0xffffffff, sleep_clear);
-
-    {
-        uint32_t v = mask_set;
-        v |= __shfl_xor_sync(0xffffffff, v, 16);
-        v |= __shfl_xor_sync(0xffffffff, v, 8);
-        v |= __shfl_xor_sync(0xffffffff, v, 4);
-        v |= __shfl_xor_sync(0xffffffff, v, 2);
-        v |= __shfl_xor_sync(0xffffffff, v, 1);
-        mask_set = v;
-    }
-    {
-        uint32_t v = mask_clr;
-        v |= __shfl_xor_sync(0xffffffff, v, 16);
-        v |= __shfl_xor_sync(0xffffffff, v, 8);
-        v |= __shfl_xor_sync(0xffffffff, v, 4);
-        v |= __shfl_xor_sync(0xffffffff, v, 2);
-        v |= __shfl_xor_sync(0xffffffff, v, 1);
-        mask_clr = v;
-    }
+    mask_set = __reduce_or_sync(0xffffffff, mask_set);
+    mask_clr = __reduce_or_sync(0xffffffff, mask_clr);
 
     // Lane 0 commits zombie/cow/skel mask updates and health damage,
     // then does serial skel arrow firing using a fresh local rng draw.
@@ -1019,22 +1004,10 @@ __device__ __forceinline__ void update_mobs_warp(
         }
     }
 
-    // Reduce arrow phase deltas.
-    arrow_health_delta = arrow_health_delta + __shfl_xor_sync(0xffffffff, arrow_health_delta, 16);
-    arrow_health_delta = arrow_health_delta + __shfl_xor_sync(0xffffffff, arrow_health_delta, 8);
-    arrow_health_delta = arrow_health_delta + __shfl_xor_sync(0xffffffff, arrow_health_delta, 4);
-    arrow_health_delta = arrow_health_delta + __shfl_xor_sync(0xffffffff, arrow_health_delta, 2);
-    arrow_health_delta = arrow_health_delta + __shfl_xor_sync(0xffffffff, arrow_health_delta, 1);
+    // Reduce arrow phase deltas (single-instruction reductions on sm_80+).
+    arrow_health_delta = (int)__reduce_add_sync(0xffffffff, (uint32_t)arrow_health_delta);
     bool arrow_sleep_any = __any_sync(0xffffffff, arrow_sleep_clear);
-    {
-        uint32_t v = arrow_mask_clr;
-        v |= __shfl_xor_sync(0xffffffff, v, 16);
-        v |= __shfl_xor_sync(0xffffffff, v, 8);
-        v |= __shfl_xor_sync(0xffffffff, v, 4);
-        v |= __shfl_xor_sync(0xffffffff, v, 2);
-        v |= __shfl_xor_sync(0xffffffff, v, 1);
-        arrow_mask_clr = v;
-    }
+    arrow_mask_clr = __reduce_or_sync(0xffffffff, arrow_mask_clr);
 
     if (lane == 0) {
         if (arrow_health_delta != 0) s.health += (int8_t)arrow_health_delta;

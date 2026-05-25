@@ -1661,10 +1661,10 @@ void autoreset_obs_kernel(
 //   - Cell-info shmem cache: 63 cells * 2 bytes = 126 bytes per block.
 //   - __syncthreads is cheap (only 32 threads).
 //
-// __launch_bounds__(32, 32): we'll launch with 32 threads/block (1 warp)
-// and want at least 32 blocks/SM resident. Lets nvcc pick a register
-// footprint that won't bottleneck occupancy.
-extern "C" __global__ __launch_bounds__(32, 32)
+// __launch_bounds__(64, 16): 64 threads/block (2 warps) per env. Brief-8
+// finding: TILE_SIZE=64 doubles concurrent warps per block while still
+// keeping 1 env per block; achieved occupancy 36->61pct vs block=32.
+extern "C" __global__ __launch_bounds__(64, 16)
 void obs_only_kernel(
     const EnvState* __restrict__ states, float* obs, int num_envs,
     int32_t* __restrict__ num_done,
@@ -1675,7 +1675,7 @@ void obs_only_kernel(
     int env_idx = blockIdx.x;
     int tid = threadIdx.x;
 
-    // Block 0 lane 0 advances reset_seed_ptr (for next step's worldgen
+    // Block 0 thread 0 advances reset_seed_ptr (for next step's worldgen
     // kernel) and resets num_done to 0 (for next step's atomicAdd
     // compaction). Together these eliminate two per-step host-side ops:
     //   - cudaMemsetAsync(num_done) graph-node insertion
@@ -1688,7 +1688,7 @@ void obs_only_kernel(
     if (env_idx >= num_envs) return;
 
     // 'obs' is (num_envs, OBS_DIM_PADDED) with 16-byte aligned rows.
-    build_observation_tile_v4<32>(states[env_idx],
+    build_observation_tile_v4<64>(states[env_idx],
         obs + (size_t)env_idx * OBS_DIM_PADDED, s_obs_cells, tid);
 }
 

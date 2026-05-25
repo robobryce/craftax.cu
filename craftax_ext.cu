@@ -256,10 +256,11 @@ public:
     static constexpr int RESET_WARPS_PER_BLOCK = RESET_BLOCK_THREADS / 32;
     static constexpr int RESET_SHMEM_BYTES = 63 * sizeof(CellInfo) * RESET_WARPS_PER_BLOCK;
 
-    // obs-only launch shape: block-per-env, one warp per block. 1323
-    // grid features + 22 tail features = 1345; the 32-thread tile
-    // covers them with float4 grid stores + scalar tail.
-    static constexpr int OBS_TILE_THREADS = 32;
+    // obs-only launch shape: 64-thread blocks (2 warps) per env (1 env/block).
+    // tile_v4 splits work across 64 threads. Brief-8 found block=64 raises
+    // achieved occupancy from 36pct to 61pct vs block=32 single-warp on the
+    // pre-batched-graph leader; ported here onto the K-batched leader.
+    static constexpr int OBS_TILE_THREADS = 64;
     static constexpr int OBS_TILE_SHMEM = 63 * sizeof(CellInfo);
 
     torch::Tensor reset() {

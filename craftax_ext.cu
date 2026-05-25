@@ -288,7 +288,7 @@ public:
             );
         }
         int wg_grid = num_envs < 256 ? num_envs : 256;
-        worldgen_done_kernel<<<wg_grid, 256, 0, stream>>>(
+        worldgen_done_kernel<<<wg_grid, 512, 0, stream>>>(
             (EnvState*)states.data_ptr(),
             done_indices.data_ptr<int32_t>(),
             num_done.data_ptr<int32_t>(),

@@ -1226,7 +1226,13 @@ __device__ __forceinline__ float wang_uniform(uint32_t key) {
 // Driven by a CUB-compacted done_indices buffer: blocks beyond num_done
 // early-exit. Eliminates the warp-divergent worldgen path that pinned
 // autoreset_obs_kernel runtime to a single env's serial generate_world.
-extern "C" __global__ __launch_bounds__(256, 4)
+// __launch_bounds__(512, 3): 512 threads/block (16 warps) for higher
+// per-block warp count, 3 blocks/SM = 48 active warps/SM (Hopper
+// theoretical max for 16-warp blocks). Brief-5 found this gives
+// +0.8pct NE=4k vs (256, 4). Wider blocks halve per-thread cell
+// loop iterations (4096/512 = 8 cells/thread vs 16) and give the
+// warp scheduler more eligible warps to hide barrier-stall latency.
+extern "C" __global__ __launch_bounds__(512, 3)
 void worldgen_done_kernel(
     EnvState* states, const int32_t* __restrict__ done_indices,
     const int32_t* __restrict__ num_done,

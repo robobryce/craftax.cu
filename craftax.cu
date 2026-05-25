@@ -492,6 +492,15 @@ __device__ __forceinline__ bool can_move_mob(const EnvState& s, const uint8_t* _
 __device__ __forceinline__ void update_mobs(EnvState& s, uint8_t* __restrict__ map_packed, uint64_t* rng_p) {
     int pr = s.player_r, pc = s.player_c;
 
+    // Fast paths: skip per-mob-type loop entirely if no mobs of that type are alive.
+    // mob_plant_bm bit layout: zombies 0..2, cows 3..5, skels 6..7, arrows 8..10.
+    constexpr uint32_t ZOMBIE_MASK_ALL = ((1u << MAX_ZOMBIES) - 1u) << ZOMBIE_MASK_BIT_OFFSET;
+    constexpr uint32_t COW_MASK_ALL    = ((1u << MAX_COWS)    - 1u) << COW_MASK_BIT_OFFSET;
+    constexpr uint32_t SKEL_MASK_ALL   = ((1u << MAX_SKELETONS) - 1u) << SKEL_MASK_BIT_OFFSET;
+    constexpr uint32_t ARROW_MASK_ALL  = ((1u << MAX_ARROWS)  - 1u) << ARROW_MASK_BIT_OFFSET;
+    uint32_t bm = s.mob_plant_bm;
+
+    if (bm & ZOMBIE_MASK_ALL) {
     for (int i = 0; i < MAX_ZOMBIES; i++) {
         if (!zombie_mask_get(s, i)) continue;
         int zr = s.zombie_r[i], zc = s.zombie_c[i];
@@ -524,7 +533,9 @@ __device__ __forceinline__ void update_mobs(EnvState& s, uint8_t* __restrict__ m
             s.zombie_r[i] = nr; s.zombie_c[i] = nc;
         }
     }
+    }
 
+    if (bm & COW_MASK_ALL) {
     for (int i = 0; i < MAX_COWS; i++) {
         if (!cow_mask_get(s, i)) continue;
         int cr = s.cow_r[i], cc = s.cow_c[i];
@@ -541,7 +552,9 @@ __device__ __forceinline__ void update_mobs(EnvState& s, uint8_t* __restrict__ m
             }
         }
     }
+    }
 
+    if (bm & SKEL_MASK_ALL) {
     for (int i = 0; i < MAX_SKELETONS; i++) {
         if (!skel_mask_get(s, i)) continue;
         int sr = s.skel_r[i], sc = s.skel_c[i];
@@ -594,7 +607,10 @@ __device__ __forceinline__ void update_mobs(EnvState& s, uint8_t* __restrict__ m
             s.skel_r[i] = nr; s.skel_c[i] = nc;
         }
     }
+    }
 
+    // Re-read mob_plant_bm — skel loop may have set new arrow bits.
+    if ((s.mob_plant_bm & ARROW_MASK_ALL) != 0) {
     for (int i = 0; i < MAX_ARROWS; i++) {
         if (!arrow_mask_get(s, i)) continue;
         int nr = s.arrow_r[i] + arrow_dr_get(s, i);
@@ -614,6 +630,7 @@ __device__ __forceinline__ void update_mobs(EnvState& s, uint8_t* __restrict__ m
             continue;
         }
         s.arrow_r[i] = nr; s.arrow_c[i] = nc;
+    }
     }
 }
 
@@ -685,6 +702,9 @@ __device__ __forceinline__ void spawn_mobs(EnvState& s, const uint8_t* __restric
 }
 
 __device__ __forceinline__ void update_plants(EnvState& s, uint8_t* __restrict__ map_packed) {
+    // Fast path: no active plants -> nothing to update.
+    constexpr uint32_t PLANT_MASK_ALL = ((1u << MAX_PLANTS) - 1u) << PLANT_MASK_BIT_OFFSET;
+    if ((s.mob_plant_bm & PLANT_MASK_ALL) == 0) return;
     for (int i = 0; i < MAX_PLANTS; i++) {
         if (!plant_mask_get(s, i)) continue;
         s.plant_age[i]++;

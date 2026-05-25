@@ -1323,10 +1323,16 @@ void worldgen_done_kernel(
             float nr = (float)r / scale;
             float nc = (float)c / scale;
 
+            // Always need water/mountain noise for the WATER/SAND/STONE
+            // branch decision. Defer tree_noise and path_noise — they are
+            // only needed in specific sub-branches:
+            //   tree_noise: needed if mountain_val > 0.85 (LAVA check),
+            //               OR if blk turns out to be GRASS (tree-roll).
+            //   path_noise: needed only if mountain_val > 0.7 (STONE/PATH).
+            // Most cells (~70pct) are GRASS / WATER / SAND outside the
+            // mountain region — saves 1-2 perlin calls per cell there.
             float water_noise    = perlin_2d_cs_f2(nr, nc, &s_cs[  0], GRID);
             float mountain_noise = perlin_2d_cs_f2(nr, nc, &s_cs[100], GRID);
-            float tree_noise     = perlin_2d_cs_f2(nr, nc, &s_cs[200], GRID);
-            float path_noise     = perlin_2d_cs_f2(nr, nc, &s_cs[300], GRID);
 
             float dist = sqrtf((float)((r-center)*(r-center) + (c-center)*(c-center)));
             float prox = 1.0f - min_f(dist / 20.0f, 1.0f);
@@ -1339,6 +1345,10 @@ void worldgen_done_kernel(
             } else if (water_val > 0.6f && water_val <= 0.75f) {
                 blk = BLK_SAND;
             } else if (mountain_val > 0.7f) {
+                // Mountain branch: need path_noise (PATH check) and
+                // tree_noise (LAVA check). Lazy-compute here.
+                float path_noise = perlin_2d_cs_f2(nr, nc, &s_cs[300], GRID);
+                float tree_noise = perlin_2d_cs_f2(nr, nc, &s_cs[200], GRID);
                 blk = BLK_STONE;
                 if (path_noise > 0.8f) blk = BLK_PATH;
                 if (mountain_val > 0.85f && water_noise > 0.4f) blk = BLK_PATH;
@@ -1353,9 +1363,13 @@ void worldgen_done_kernel(
                 else if (ore_roll < 0.075f)
                     blk = BLK_COAL;
             }
-            if (blk == BLK_GRASS && tree_noise > 0.5f) {
-                float tree_roll = wang_uniform(cell_base * 2246822519u + (uint32_t)i + 4096u);
-                if (tree_roll > 0.8f) blk = BLK_TREE;
+            if (blk == BLK_GRASS) {
+                // GRASS branch: need tree_noise for tree-roll. Lazy-compute.
+                float tree_noise = perlin_2d_cs_f2(nr, nc, &s_cs[200], GRID);
+                if (tree_noise > 0.5f) {
+                    float tree_roll = wang_uniform(cell_base * 2246822519u + (uint32_t)i + 4096u);
+                    if (tree_roll > 0.8f) blk = BLK_TREE;
+                }
             }
 
             // Player spawn cell forced to GRASS (saves a separate tid==0

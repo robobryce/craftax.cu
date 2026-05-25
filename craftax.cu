@@ -1138,12 +1138,23 @@ void step_only_kernel_warp(
     bool near_furnace = false;
     {
         int pr = s.player_r, pc = s.player_c;
-        const int dr8[8] = {0, 0, -1, 1, -1, -1, 1, 1};
-        const int dc8[8] = {-1, 1, 0, 0, -1, 1, -1, 1};
         bool table_match = false;
         bool furnace_match = false;
         if (lane < 8) {
-            int nr = pr + dr8[lane], nc = pc + dc8[lane];
+            // Compute (dr,dc) from lane index with bit ops, avoiding the
+            // compiler emitting a stack-resident const int[8] which costs
+            // 64 bytes of STACK and 4 STL.128 spills at kernel entry. The
+            // 8-neighbor pattern is:
+            //   lane 0:(0,-1) 1:(0,+1) 2:(-1,0) 3:(+1,0)
+            //   lane 4:(-1,-1) 5:(-1,+1) 6:(+1,-1) 7:(+1,+1)
+            int dr, dc;
+            if (lane < 2) { dr = 0; dc = (lane == 1) ? 1 : -1; }
+            else if (lane < 4) { dr = (lane == 3) ? 1 : -1; dc = 0; }
+            else {
+                dr = (lane & 2) ? 1 : -1;
+                dc = (lane & 1) ? 1 : -1;
+            }
+            int nr = pr + dr, nc = pc + dc;
             if (in_bounds(nr, nc)) {
                 int8_t b = map_get(s, nr, nc);
                 table_match = (b == BLK_TABLE);

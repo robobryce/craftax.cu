@@ -273,7 +273,35 @@ __device__ void generate_world(EnvState& s, uint64_t seed, int env_id) {
 // ============================================================
 // Step Logic
 // ============================================================
-__device__ void do_crafting(EnvState& s, int action) {
+// Variant for warp-cooperative callers: accepts pre-computed near_table /
+// near_furnace flags so lane 0 doesn't re-scan 8 neighbors twice serially.
+__device__ __forceinline__ void do_crafting_with_near(
+    EnvState& s, int action, bool near_table, bool near_furnace) {
+    if (action == ACT_MAKE_WOOD_PICK && near_table && s.inv[0] >= 1) {
+        s.inv[0]--; s.inv[6]++; s.achievements[ACH_MAKE_WOOD_PICK] = true;
+    }
+    if (action == ACT_MAKE_STONE_PICK && near_table && s.inv[0] >= 1 && s.inv[1] >= 1) {
+        s.inv[0]--; s.inv[1]--; s.inv[7]++; s.achievements[ACH_MAKE_STONE_PICK] = true;
+    }
+    if (action == ACT_MAKE_IRON_PICK && near_table && near_furnace &&
+        s.inv[0] >= 1 && s.inv[1] >= 1 && s.inv[3] >= 1 && s.inv[2] >= 1) {
+        s.inv[0]--; s.inv[1]--; s.inv[3]--; s.inv[2]--;
+        s.inv[8]++; s.achievements[ACH_MAKE_IRON_PICK] = true;
+    }
+    if (action == ACT_MAKE_WOOD_SWORD && near_table && s.inv[0] >= 1) {
+        s.inv[0]--; s.inv[9]++; s.achievements[ACH_MAKE_WOOD_SWORD] = true;
+    }
+    if (action == ACT_MAKE_STONE_SWORD && near_table && s.inv[0] >= 1 && s.inv[1] >= 1) {
+        s.inv[0]--; s.inv[1]--; s.inv[10]++; s.achievements[ACH_MAKE_STONE_SWORD] = true;
+    }
+    if (action == ACT_MAKE_IRON_SWORD && near_table && near_furnace &&
+        s.inv[0] >= 1 && s.inv[1] >= 1 && s.inv[3] >= 1 && s.inv[2] >= 1) {
+        s.inv[0]--; s.inv[1]--; s.inv[3]--; s.inv[2]--;
+        s.inv[11]++; s.achievements[ACH_MAKE_IRON_SWORD] = true;
+    }
+}
+
+__device__ __forceinline__ void do_crafting(EnvState& s, int action) {
     bool near_table = is_near_block(s, BLK_TABLE);
     bool near_furnace = is_near_block(s, BLK_FURNACE);
 
@@ -301,7 +329,7 @@ __device__ void do_crafting(EnvState& s, int action) {
     }
 }
 
-__device__ void do_action(EnvState& s, uint64_t* rng_p) {
+__device__ __forceinline__ void do_action(EnvState& s, uint64_t* rng_p) {
     int tr = s.player_r + DIR_DR[s.player_dir];
     int tc = s.player_c + DIR_DC[s.player_dir];
     if (!in_bounds(tr, tc)) return;
@@ -405,7 +433,7 @@ __device__ void do_action(EnvState& s, uint64_t* rng_p) {
     }
 }
 
-__device__ void place_block(EnvState& s, int action) {
+__device__ __forceinline__ void place_block(EnvState& s, int action) {
     int tr = s.player_r + DIR_DR[s.player_dir];
     int tc = s.player_c + DIR_DC[s.player_dir];
     if (!in_bounds(tr, tc)) return;
@@ -438,7 +466,7 @@ __device__ void place_block(EnvState& s, int action) {
     }
 }
 
-__device__ void move_player(EnvState& s, int action) {
+__device__ __forceinline__ void move_player(EnvState& s, int action) {
     if (action < 1 || action > 4) return;
     int nr = s.player_r + DIR_DR[action];
     int nc = s.player_c + DIR_DC[action];
@@ -449,7 +477,7 @@ __device__ void move_player(EnvState& s, int action) {
     s.player_r = nr; s.player_c = nc;
 }
 
-__device__ bool can_move_mob(const EnvState& s, int r, int c) {
+__device__ __forceinline__ bool can_move_mob(const EnvState& s, int r, int c) {
     if (!in_bounds(r, c)) return false;
     int8_t blk = map_get(s, r, c);
     if (is_solid(blk)) return false;
@@ -459,7 +487,7 @@ __device__ bool can_move_mob(const EnvState& s, int r, int c) {
     return true;
 }
 
-__device__ void update_mobs(EnvState& s, uint64_t* rng_p) {
+__device__ __forceinline__ void update_mobs(EnvState& s, uint64_t* rng_p) {
     int pr = s.player_r, pc = s.player_c;
 
     for (int i = 0; i < MAX_ZOMBIES; i++) {
@@ -584,7 +612,7 @@ __device__ void update_mobs(EnvState& s, uint64_t* rng_p) {
     }
 }
 
-__device__ void spawn_mobs(EnvState& s, uint64_t* rng_p) {
+__device__ __forceinline__ void spawn_mobs(EnvState& s, uint64_t* rng_p) {
     int pr = s.player_r, pc = s.player_c;
 
     int n_cows = 0, n_zombies = 0, n_skels = 0;
@@ -650,7 +678,7 @@ __device__ void spawn_mobs(EnvState& s, uint64_t* rng_p) {
     }
 }
 
-__device__ void update_plants(EnvState& s) {
+__device__ __forceinline__ void update_plants(EnvState& s) {
     for (int i = 0; i < MAX_PLANTS; i++) {
         if (!s.plant_mask[i]) continue;
         s.plant_age[i]++;
@@ -663,7 +691,7 @@ __device__ void update_plants(EnvState& s) {
     }
 }
 
-__device__ void update_intrinsics(EnvState& s, int action) {
+__device__ __forceinline__ void update_intrinsics(EnvState& s, int action) {
     if (action == ACT_SLEEP && s.energy < 9) s.is_sleeping = true;
     if (s.energy >= 9 && s.is_sleeping) {
         s.is_sleeping = false;
@@ -1106,6 +1134,29 @@ void step_only_kernel_warp(
     uint32_t old_ach_mask = __reduce_or_sync(0xffffffffu, my_old_ach);
     int old_health = s.health;
 
+    // Phase: cooperative is_near_block(BLK_TABLE) and (BLK_FURNACE).
+    // 8 lanes each check 1 of 8 neighbors; __any_sync gives the OR.
+    // Saves the two 8-iter serial scans inside lane 0's do_crafting.
+    bool near_table = false;
+    bool near_furnace = false;
+    {
+        int pr = s.player_r, pc = s.player_c;
+        const int dr8[8] = {0, 0, -1, 1, -1, -1, 1, 1};
+        const int dc8[8] = {-1, 1, 0, 0, -1, 1, -1, 1};
+        bool table_match = false;
+        bool furnace_match = false;
+        if (lane < 8) {
+            int nr = pr + dr8[lane], nc = pc + dc8[lane];
+            if (in_bounds(nr, nc)) {
+                int8_t b = map_get(s, nr, nc);
+                table_match = (b == BLK_TABLE);
+                furnace_match = (b == BLK_FURNACE);
+            }
+        }
+        near_table = __any_sync(0xffffffff, table_match);
+        near_furnace = __any_sync(0xffffffff, furnace_match);
+    }
+
     // Lane 0 publishes done into shared memory so all 32 lanes see it
     // for the cooperative atomicAdd compaction at end-of-block.
     __shared__ int s_done;
@@ -1118,7 +1169,7 @@ void step_only_kernel_warp(
         // modify-write traffic to shared memory disappears.
         uint64_t local_rng = s.rng;
 
-        do_crafting(s, action);
+        do_crafting_with_near(s, action, near_table, near_furnace);
         if (action == ACT_DO) do_action(s, &local_rng);
         if (action >= ACT_PLACE_STONE && action <= ACT_PLACE_PLANT) place_block(s, action);
         move_player(s, action);

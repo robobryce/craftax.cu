@@ -1064,7 +1064,7 @@ extern "C" __global__ void reset_kernel(
 // to ~100 percent at NE=4096 (Achieved Occupancy was 2.97 percent
 // pre-change). Shared mem usage 2288 bytes/block; H100 228 KB/SM gives
 // 32 blocks/SM headroom independent of shmem.
-extern "C" __global__ __launch_bounds__(32, 48)
+extern "C" __global__ __launch_bounds__(32, 64)
 void step_only_kernel_warp(
     EnvState* states, const int32_t* actions,
     float* rewards, int8_t* dones,
@@ -1097,19 +1097,20 @@ void step_only_kernel_warp(
 
     EnvState& s = *reinterpret_cast<EnvState*>(s_state_buf);
 
+    // Save old achievement state in parallel: lane i saves achievement[i].
+    // Eliminates the 22-iter serial save loop in lane 0. Bit i set if
+    // achievement i was already true at start-of-step. Reduce-or across
+    // the warp to give every lane a consistent old_ach_mask.
+    uint32_t my_old_ach = (lane < NUM_ACHIEVEMENTS && s.achievements[lane])
+        ? (1u << lane) : 0u;
+    uint32_t old_ach_mask = __reduce_or_sync(0xffffffffu, my_old_ach);
+    int old_health = s.health;
+
     // Lane 0 publishes done into shared memory so all 32 lanes see it
     // for the cooperative atomicAdd compaction at end-of-block.
     __shared__ int s_done;
     if (lane == 0) {
         int action = actions[env_idx];
-
-        int old_health = s.health;
-        // Pack 22 old-achievement bools into a uint32 bitmask (saves ~22
-        // registers vs the bool[22] array. Bit i = old value of achievements[i].
-        uint32_t old_ach_mask = 0;
-        #pragma unroll
-        for (int i = 0; i < NUM_ACHIEVEMENTS; i++)
-            old_ach_mask |= ((uint32_t)s.achievements[i]) << i;
 
         if (s.is_sleeping) action = ACT_NOOP;
 
@@ -1128,19 +1129,26 @@ void step_only_kernel_warp(
 
         s.rng = local_rng;
 
-        for (int i = 0; i < NUM_INVENTORY; i++)
-            s.inv[i] = clamp_i(s.inv[i], 0, 9);
-
         s.timestep++;
         float t_frac = fmodf((float)s.timestep / (float)DAY_LENGTH, 1.0f) + 0.3f;
         float cos_val = __cosf(3.14159265f * t_frac);
         s.light_level = 1.0f - fabsf(cos_val * cos_val * cos_val);
+    }
+    __syncwarp();
 
-        // New achievement diff via popcount of bits-set-this-step.
-        uint32_t new_ach_mask = 0;
-        #pragma unroll
-        for (int i = 0; i < NUM_ACHIEVEMENTS; i++)
-            new_ach_mask |= ((uint32_t)s.achievements[i]) << i;
+    // Parallel post-step work: lanes 0..11 each clamp one inventory slot.
+    if (lane < NUM_INVENTORY) {
+        int8_t v = s.inv[lane];
+        s.inv[lane] = (v < 0) ? 0 : (v > 9 ? 9 : v);
+    }
+
+    // Lanes 0..21 each read new achievement bit; warp-reduce-or to assemble
+    // new_ach_mask. Replaces the 22-iter serial diff loop in lane 0.
+    uint32_t my_new_ach = (lane < NUM_ACHIEVEMENTS && s.achievements[lane])
+        ? (1u << lane) : 0u;
+    uint32_t new_ach_mask = __reduce_or_sync(0xffffffffu, my_new_ach);
+
+    if (lane == 0) {
         float ach_reward = (float)__popc(new_ach_mask & ~old_ach_mask);
         float health_reward = (float)(s.health - old_health) * 0.1f;
         rewards[env_idx] = ach_reward + health_reward;

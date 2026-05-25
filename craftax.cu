@@ -1104,8 +1104,12 @@ void step_only_kernel_warp(
         int action = actions[env_idx];
 
         int old_health = s.health;
-        bool old_ach[NUM_ACHIEVEMENTS];
-        for (int i = 0; i < NUM_ACHIEVEMENTS; i++) old_ach[i] = s.achievements[i];
+        // Pack 22 old-achievement bools into a uint32 bitmask (saves ~22
+        // registers vs the bool[22] array. Bit i = old value of achievements[i].
+        uint32_t old_ach_mask = 0;
+        #pragma unroll
+        for (int i = 0; i < NUM_ACHIEVEMENTS; i++)
+            old_ach_mask |= ((uint32_t)s.achievements[i]) << i;
 
         if (s.is_sleeping) action = ACT_NOOP;
 
@@ -1132,9 +1136,12 @@ void step_only_kernel_warp(
         float cos_val = __cosf(3.14159265f * t_frac);
         s.light_level = 1.0f - fabsf(cos_val * cos_val * cos_val);
 
-        float ach_reward = 0;
+        // New achievement diff via popcount of bits-set-this-step.
+        uint32_t new_ach_mask = 0;
+        #pragma unroll
         for (int i = 0; i < NUM_ACHIEVEMENTS; i++)
-            ach_reward += (float)(s.achievements[i] && !old_ach[i]);
+            new_ach_mask |= ((uint32_t)s.achievements[i]) << i;
+        float ach_reward = (float)__popc(new_ach_mask & ~old_ach_mask);
         float health_reward = (float)(s.health - old_health) * 0.1f;
         rewards[env_idx] = ach_reward + health_reward;
 
@@ -1181,8 +1188,12 @@ void step_only_kernel(
         int action = actions[idx];
 
         int old_health = s.health;
-        bool old_ach[NUM_ACHIEVEMENTS];
-        for (int i = 0; i < NUM_ACHIEVEMENTS; i++) old_ach[i] = s.achievements[i];
+        // Pack 22 old-achievement bools into a uint32 bitmask (saves a stack
+        // bool[22] and a 22-iter reward diff loop at end-of-step).
+        uint32_t old_ach_mask = 0;
+        #pragma unroll
+        for (int i = 0; i < NUM_ACHIEVEMENTS; i++)
+            old_ach_mask |= ((uint32_t)s.achievements[i]) << i;
 
         if (s.is_sleeping) action = ACT_NOOP;
 
@@ -1213,9 +1224,12 @@ void step_only_kernel(
         float cos_val = __cosf(3.14159265f * t_frac);
         s.light_level = 1.0f - fabsf(cos_val * cos_val * cos_val);
 
-        float ach_reward = 0;
+        // New achievement diff via popcount.
+        uint32_t new_ach_mask = 0;
+        #pragma unroll
         for (int i = 0; i < NUM_ACHIEVEMENTS; i++)
-            ach_reward += (float)(s.achievements[i] && !old_ach[i]);
+            new_ach_mask |= ((uint32_t)s.achievements[i]) << i;
+        float ach_reward = (float)__popc(new_ach_mask & ~old_ach_mask);
         float health_reward = (float)(s.health - old_health) * 0.1f;
         rewards[idx] = ach_reward + health_reward;
 

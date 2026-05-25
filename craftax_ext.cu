@@ -48,7 +48,7 @@ static_assert(sizeof(EnvState) < 16384, "EnvState too large");
 // them. PPO-style usage (different actions tensor per call) is also
 // opted out via the data_ptr equality check inside step().
 #ifndef CRAFTAX_BATCH_K
-#define CRAFTAX_BATCH_K 128
+#define CRAFTAX_BATCH_K 256
 #endif
 #ifndef CRAFTAX_BATCH_NE_MIN
 #define CRAFTAX_BATCH_NE_MIN 1024

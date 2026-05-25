@@ -64,6 +64,46 @@ __device__ __forceinline__ float perlin_2d_cs(
     return (nx0 + v * (nx1 - nx0) + 1.0f) * 0.5f;
 }
 
+// Float2-packed (cos, sin) variant. The cos/sin tables are interleaved
+// in a single float2 array so each angle's pair lands in 8 contiguous
+// bytes in shmem; one LDS.U.64 reads both at once instead of two
+// separate LDS.U.32. Halves the number of shmem load instructions per
+// cell from 8 to 4 per perlin_2d call (32 to 16 across the 4 layers).
+__device__ __forceinline__ float perlin_2d_cs_f2(
+    float x, float y,
+    const float2* __restrict__ cs_pair,
+    int grid_size
+) {
+    int x0 = (int)floorf(x), y0 = (int)floorf(y);
+    float fx = x - x0, fy = y - y0;
+    float u = perlin_interp(fx), v = perlin_interp(fy);
+
+    // grid_size=10 here; saved divs/mods constant-folded by callsite.
+    int x0w = x0 - (x0 / grid_size) * grid_size; if (x0w < 0) x0w += grid_size;
+    int y0w = y0 - (y0 / grid_size) * grid_size; if (y0w < 0) y0w += grid_size;
+    int x1w = (x0w + 1) % grid_size;
+    int y1w = (y0w + 1) % grid_size;
+
+    int i00 = x0w * grid_size + y0w;
+    int i10 = x1w * grid_size + y0w;
+    int i01 = x0w * grid_size + y1w;
+    int i11 = x1w * grid_size + y1w;
+
+    float2 a00 = cs_pair[i00];
+    float2 a10 = cs_pair[i10];
+    float2 a01 = cs_pair[i01];
+    float2 a11 = cs_pair[i11];
+
+    float n00 = a00.x * fx       + a00.y * fy;
+    float n10 = a10.x * (fx-1.f) + a10.y * fy;
+    float n01 = a01.x * fx       + a01.y * (fy-1.f);
+    float n11 = a11.x * (fx-1.f) + a11.y * (fy-1.f);
+
+    float nx0 = n00 + u * (n10 - n00);
+    float nx1 = n01 + u * (n11 - n01);
+    return (nx0 + v * (nx1 - nx0) + 1.0f) * 0.5f;
+}
+
 // ============================================================
 // World Generation (Reset)
 // ============================================================
@@ -1197,11 +1237,13 @@ void worldgen_done_kernel(
     int tid = threadIdx.x;
     int bsz = blockDim.x;
 
-    // Layer-major cos/sin pairs in shared memory: per env we precompute
-    // cos(angle) and sin(angle) once and reuse them across the 4096-cell
-    // Perlin sweep. Removes 4 trig ops per cell from the inner loop.
-    __shared__ float s_cos[4 * 100];
-    __shared__ float s_sin[4 * 100];
+    // Layer-major (cos, sin) pairs in shared memory, INTERLEAVED as
+    // float2: per env we precompute once and reuse them across the
+    // 4096-cell Perlin sweep. The float2 layout lets the cell loop
+    // issue LDS.U.64 (one wide load per angle) instead of two LDS.U.32
+    // (separate cos and sin arrays). Halves the shmem load instruction
+    // count per cell.
+    __shared__ float2 s_cs[4 * 100];
     // Unpacked scratch map: 4096 bytes. Threads write their own cell with
     // a plain byte store (no atomics, no race) and a final pack pass
     // produces the 2048-byte 4-bit-packed s.map_packed in one cooperative
@@ -1235,8 +1277,9 @@ void worldgen_done_kernel(
         uint32_t angle_base = (uint32_t)env_seed_id ^ (uint32_t)(reset_seed & 0xFFFFFFFFu);
         for (int o = tid; o < 400; o += bsz) {
             float a = wang_uniform(angle_base * 0x9E3779B9u + (uint32_t)o) * two_pi;
-            s_cos[o] = __cosf(a);
-            s_sin[o] = __sinf(a);
+            float c, s_;
+            __sincosf(a, &s_, &c);  // single inst computes both
+            s_cs[o] = make_float2(c, s_);
         }
         // tid==0 resets s_has_diamond inside the angle-gen window so it
         // doesn't need its own __syncthreads before the cell loop — the
@@ -1274,10 +1317,10 @@ void worldgen_done_kernel(
             float nr = (float)r / scale;
             float nc = (float)c / scale;
 
-            float water_noise    = perlin_2d_cs(nr, nc, &s_cos[  0], &s_sin[  0], GRID);
-            float mountain_noise = perlin_2d_cs(nr, nc, &s_cos[100], &s_sin[100], GRID);
-            float tree_noise     = perlin_2d_cs(nr, nc, &s_cos[200], &s_sin[200], GRID);
-            float path_noise     = perlin_2d_cs(nr, nc, &s_cos[300], &s_sin[300], GRID);
+            float water_noise    = perlin_2d_cs_f2(nr, nc, &s_cs[  0], GRID);
+            float mountain_noise = perlin_2d_cs_f2(nr, nc, &s_cs[100], GRID);
+            float tree_noise     = perlin_2d_cs_f2(nr, nc, &s_cs[200], GRID);
+            float path_noise     = perlin_2d_cs_f2(nr, nc, &s_cs[300], GRID);
 
             float dist = sqrtf((float)((r-center)*(r-center) + (c-center)*(c-center)));
             float prox = 1.0f - min_f(dist / 20.0f, 1.0f);

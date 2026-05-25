@@ -1092,8 +1092,13 @@ extern "C" __global__ void reset_kernel(
 // blocks/SM = 4224 max blocks, so we go from 4 percent of GPU lit up
 // to ~100 percent at NE=4096 (Achieved Occupancy was 2.97 percent
 // pre-change). Shared mem usage 2288 bytes/block; H100 228 KB/SM gives
-// 32 blocks/SM headroom independent of shmem.
-extern "C" __global__ __launch_bounds__(32, 64)
+// 32 blocks/SM headroom independent of shmem. With map_packed extracted
+// out of EnvState, the per-block shmem cost drops from 2288B to 208B,
+// so the 32-block-per-SM limit is reached without smem pressure. The
+// minnctapersm value of 32 is the H100 max_blocks_per_sm for 1-warp
+// blocks; values beyond that are clamped (ptxas warned earlier when
+// 64 was specified).
+extern "C" __global__ __launch_bounds__(32, 32)
 void step_only_kernel_warp(
     EnvState* states, uint8_t* map_buffer, const int32_t* actions,
     float* rewards, int8_t* dones,
@@ -1104,51 +1109,35 @@ void step_only_kernel_warp(
     if (env_idx >= num_envs) return;
     int lane = threadIdx.x;  // 0..31
 
-    uint8_t* env_map_g = map_buffer + (size_t)env_idx * MAP_PACKED_SIZE;
+    // Per-env map pointer: 2KB rarely-mutated buffer in gmem. Read-mostly
+    // pattern (only do_action mining/place_block touches it on a fraction
+    // of steps) — L1 caches the working set across the step body. Leaving
+    // it in gmem (rather than copying into shmem each step) eliminates
+    // ~2KB of state traffic and the cooperative writeback that dirtied
+    // smem with bytes that never changed.
+    uint8_t* env_map = map_buffer + (size_t)env_idx * MAP_PACKED_SIZE;
 
-    // Shared-memory staging buffers: small EnvState header (208B) and the
-    // 2KB packed map. Both are loaded cooperatively on entry; lane 0's
-    // serial step logic then operates entirely against shmem (single-cycle
-    // LDS latency for every map_get/map_set rather than ~22-cycle L1
-    // latency that would result from reading the gmem map directly).
-    //
-    // s_dirty_map: lane 0 sets to 1 if any map_set fires during the step.
-    // Most steps don't mutate the map (the env may not even be in mining
-    // mode), so the conditional cooperative writeback skips 2KB of gmem
-    // store traffic per step in the common case.
+    // Shared-memory staging buffer for one env's EnvState. The struct
+    // already has __align__(16); the buffer is 16-byte aligned via
+    // alignas(16) so 16-byte LDG/STS instructions fit perfectly.
     __shared__ alignas(16) uint8_t s_state_buf[sizeof(EnvState)];
-    __shared__ alignas(16) uint8_t s_map_buf[MAP_PACKED_SIZE];
-    __shared__ int s_dirty_map;
 
-    constexpr int N16_STATE = sizeof(EnvState) / 16;     // ~13 chunks
-    constexpr int N16_MAP   = MAP_PACKED_SIZE / 16;      // 128 chunks
+    constexpr int N16 = sizeof(EnvState) / 16;  // ~13 chunks (post-extraction)
     static_assert(sizeof(EnvState) % 16 == 0,
                   "EnvState must be 16-byte multiple for vectorized LDG/STS");
-    static_assert(MAP_PACKED_SIZE % 16 == 0,
-                  "MAP_PACKED_SIZE must be 16-byte multiple for vectorized LDG/STS");
 
-    // Cooperative LDG.128 load of the small EnvState header. ~13 chunks
-    // covered by 1 warp stride (lanes >= 13 predicated off). Down from
-    // 5 strides pre-extraction when the 2KB map was inlined in EnvState.
+    // Cooperative LDG.128 load. With map_packed extracted, EnvState is
+    // ~208 bytes / 13 chunks — fits in a single warp stride (lanes >= 13
+    // predicated off). Down from 5 strides * 32 lanes pre-extraction.
     const uint4* g_state_u4 = reinterpret_cast<const uint4*>(&states[env_idx]);
     uint4* s_state_u4 = reinterpret_cast<uint4*>(s_state_buf);
-    if (lane < N16_STATE) {
-        s_state_u4[lane] = g_state_u4[lane];
-    }
-
-    // Cooperative LDG.128 load of the packed map. 128 chunks = 4 strides.
-    const uint4* g_map_u4 = reinterpret_cast<const uint4*>(env_map_g);
-    uint4* s_map_u4 = reinterpret_cast<uint4*>(s_map_buf);
     #pragma unroll
-    for (int i = lane; i < N16_MAP; i += 32) {
-        s_map_u4[i] = g_map_u4[i];
+    for (int i = lane; i < N16; i += 32) {
+        s_state_u4[i] = g_state_u4[i];
     }
-
-    if (lane == 0) s_dirty_map = 0;
     __syncwarp();
 
     EnvState& s = *reinterpret_cast<EnvState*>(s_state_buf);
-    uint8_t* env_map = s_map_buf;
 
     // Save old achievement state. Now that achievements is a uint32_t
     // bitmask in the struct, we just read it directly. No parallel reduce
@@ -1202,19 +1191,11 @@ void step_only_kernel_warp(
         // modify-write traffic to shared memory disappears.
         uint64_t local_rng = s.rng;
 
-        // Track which sub-paths can mutate the map. Cheap to set without
-        // checking individual cells — overestimates but the writeback
-        // sweep amortises across all 4 strides regardless. update_plants
-        // mutates only when a plant ages past 600 ticks (~rare).
-        bool may_mutate_map =
-            (action == ACT_DO) ||
-            (action >= ACT_PLACE_STONE && action <= ACT_PLACE_PLANT);
-
         do_crafting_with_near(s, action, near_table, near_furnace);
         if (action == ACT_DO) do_action(s, env_map, &local_rng);
         if (action >= ACT_PLACE_STONE && action <= ACT_PLACE_PLANT) place_block(s, env_map, action);
         move_player(s, env_map, action);
-        update_mobs(s, env_map, &local_rng);  // arrows can hit FURNACE/TABLE
+        update_mobs(s, env_map, &local_rng);
         spawn_mobs(s, env_map, &local_rng);
         update_plants(s, env_map);
         update_intrinsics(s, actions[env_idx]);
@@ -1225,30 +1206,6 @@ void step_only_kernel_warp(
         float t_frac = fmodf((float)s.timestep / (float)DAY_LENGTH, 1.0f) + 0.3f;
         float cos_val = __cosf(3.14159265f * t_frac);
         s.light_level = 1.0f - fabsf(cos_val * cos_val * cos_val);
-
-        // Mark map dirty if any mutating path was taken. Conservative —
-        // do_action's GRASS / WATER cases don't mutate, but the writeback
-        // skip is meaningful when none of the gating actions fired.
-        // update_mobs / update_plants mutations happen in narrow windows
-        // (arrow hits TABLE/FURNACE, plant_age >= 600); we currently
-        // include them via update_plants's any-mutating flag below.
-        // Always treat update_mobs / update_plants as potentially
-        // mutating to keep correctness simple; pure-NOOP / movement
-        // steps with no plants and no arrow hits skip writeback.
-        // (To be precise we'd track each path; this approximation only
-        // costs a writeback in rare cases.)
-        if (may_mutate_map) s_dirty_map = 1;
-
-        // Plants/arrows mutation path: setting dirty conservatively any
-        // time s has any active plant or active arrow. Cheap check that
-        // avoids missing the rare update_mobs/update_plants writes.
-        bool has_plant = false;
-        #pragma unroll
-        for (int i = 0; i < MAX_PLANTS; i++) has_plant = has_plant || s.plant_mask[i];
-        bool has_arrow = false;
-        #pragma unroll
-        for (int i = 0; i < MAX_ARROWS; i++) has_arrow = has_arrow || s.arrow_mask[i];
-        if (has_plant || has_arrow) s_dirty_map = 1;
     }
     __syncwarp();
 
@@ -1275,24 +1232,14 @@ void step_only_kernel_warp(
         s_done = done ? 1 : 0;
     }
 
+    // Cooperative writeback: 32 lanes, 16-byte stores back to gmem.
+    // Only the small EnvState header — map_packed already lives in its
+    // own gmem buffer and is mutated in-place by do_action/place_block.
     __syncwarp();
-    int dirty_map = s_dirty_map;
-
-    // Cooperative writeback of the small EnvState header (always).
     uint4* g_state_w = reinterpret_cast<uint4*>(&states[env_idx]);
-    if (lane < N16_STATE) {
-        g_state_w[lane] = s_state_u4[lane];
-    }
-
-    // Cooperative writeback of the map (only when dirtied). Most steps
-    // don't trigger the gating actions / arrow hits / plant ageings, so
-    // this skip frequently saves 2KB of gmem store traffic per env.
-    if (dirty_map) {
-        uint4* g_map_w = reinterpret_cast<uint4*>(env_map_g);
-        #pragma unroll
-        for (int i = lane; i < N16_MAP; i += 32) {
-            g_map_w[i] = s_map_u4[i];
-        }
+    #pragma unroll
+    for (int i = lane; i < N16; i += 32) {
+        g_state_w[i] = s_state_u4[i];
     }
 
     // Atomic compaction into done_indices. Replaces cub::DeviceSelect.

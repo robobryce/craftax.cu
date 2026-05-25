@@ -364,6 +364,17 @@ __device__ __forceinline__ int8_t map_get(const uint8_t* __restrict__ map_packed
     return (c & 1) ? (byte >> 4) : (byte & 0x0F);
 }
 
+// Read-only variant of map_get. Use in obs_only_kernel where map_packed
+// is never mutated; avoids L1TEX scoreboard stalls by reading through
+// the read-only cache (texture path). UNSAFE in step kernels because
+// do_action / place_block call map_set which doesn't invalidate the
+// read-only cache.
+__device__ __forceinline__ int8_t map_get_const(const uint8_t* __restrict__ map_packed, int r, int c) {
+    int idx = r * MAP_PACKED_ROW + (c >> 1);
+    uint8_t byte = __ldg(&map_packed[idx]);
+    return (c & 1) ? (byte >> 4) : (byte & 0x0F);
+}
+
 __device__ __forceinline__ void map_set(uint8_t* __restrict__ map_packed, int r, int c, int8_t val) {
     int idx = r * MAP_PACKED_ROW + (c >> 1);
     uint8_t byte = map_packed[idx];

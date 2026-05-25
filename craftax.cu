@@ -790,7 +790,10 @@ __device__ __forceinline__ void compute_cell_infos_tile(
         int r = pr + dr_off - 3;
         int c = pc + dc_off - 4;
         bool inb = in_bounds(r, c);
-        uint8_t blk = inb ? (uint8_t)map_get(map_packed, r, c) : (uint8_t)BLK_OUT_OF_BOUNDS;
+        // map_get_const: read-only cache path - map_packed is not mutated
+        // in obs/autoreset path (no map_set calls), so __ldg is safe and
+        // saves L1TEX scoreboard stalls.
+        uint8_t blk = inb ? (uint8_t)map_get_const(map_packed, r, c) : (uint8_t)BLK_OUT_OF_BOUNDS;
         uint8_t mob = 0;
         if (inb) {
             #pragma unroll

@@ -1271,7 +1271,7 @@ void step_only_kernel_warp(
 // The map stays in gmem because (a) staging it would cost 32 * 2048 =
 // 64KB shmem per warp -- way over budget; (b) it's read-mostly and L1
 // caches per-env reads efficiently.
-extern "C" __global__ __launch_bounds__(64, 16)
+extern "C" __global__ __launch_bounds__(64, 20)
 void step_only_kernel(
     EnvState* states, uint8_t* map_buffer, const int32_t* actions,
     float* rewards, int8_t* dones,

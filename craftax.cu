@@ -1250,10 +1250,18 @@ void step_only_kernel_warp(
     }
 }
 
-// Per-thread step kernel: 1 thread per env, no shmem staging. Used at
-// high NE where the per-thread layout's 32x parallelism advantage beats
-// the warp-staged kernel's per-env smem speedup. (At NE=32k iter-1
-// warp-staged hit 141M SPS vs prior per-thread leader 178M SPS.)
+// Per-thread step kernel: 1 thread per env. With map_packed extracted
+// out of EnvState the small 208B header fits in shmem-stage at low cost.
+// Each warp cooperatively loads its 32 envs' state headers (32 * 208 =
+// 6656 B) via coalesced LDG.128 — the 32-thread cooperative pattern
+// across 13 chunks per env coalesces perfectly across the warp. Each
+// thread then operates against its env's shmem copy and the gmem map
+// (read-mostly, L1-cached). After serial logic, cooperative writeback
+// stores the (possibly mutated) state header back to gmem.
+//
+// The map stays in gmem because (a) staging it would cost 32 * 2048 =
+// 64KB shmem per warp -- way over budget; (b) it's read-mostly and L1
+// caches per-env reads efficiently.
 extern "C" __global__ __launch_bounds__(64, 16)
 void step_only_kernel(
     EnvState* states, uint8_t* map_buffer, const int32_t* actions,
@@ -1261,12 +1269,55 @@ void step_only_kernel(
     int32_t* __restrict__ done_indices, int32_t* __restrict__ num_done,
     int num_envs
 ) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    constexpr int N16 = sizeof(EnvState) / 16;  // ~13 chunks
+    static_assert(sizeof(EnvState) % 16 == 0,
+                  "EnvState must be 16-byte multiple for vectorized LDG/STS");
+
+    // Per-block: 64 threads = 2 warps; 32 envs per warp.
+    constexpr int WARPS_PER_BLOCK = 2;
+    constexpr int ENVS_PER_WARP = 32;
+    __shared__ alignas(16) uint8_t s_state_buf[WARPS_PER_BLOCK * ENVS_PER_WARP * sizeof(EnvState)];
+
+    int warp_id = threadIdx.x >> 5;
+    int lane    = threadIdx.x & 31;
+    int warp_env_base = blockIdx.x * blockDim.x + warp_id * ENVS_PER_WARP;
+    int idx = warp_env_base + lane;
     bool valid = (idx < num_envs);
     bool done = false;
 
+    // Cooperative LDG.128 load: 32 lanes pull contiguous uint4s spanning
+    // the warp's 32 EnvStates. Pattern: lane L pulls chunks at (warp_base +
+    // stride*32 + L) which is byte-contiguous across the lanes within a
+    // stride. Total chunks = 32 * 13 = 416, so 13 strides per warp.
+    const uint4* g_state_warp = reinterpret_cast<const uint4*>(&states[warp_env_base]);
+    uint4* s_state_warp = reinterpret_cast<uint4*>(s_state_buf + warp_id * ENVS_PER_WARP * sizeof(EnvState));
+    int total_chunks = ENVS_PER_WARP * N16;
+    bool warp_full = (warp_env_base + ENVS_PER_WARP <= num_envs);
+    if (warp_full) {
+        // Fast path: all 32 envs are valid, so we can do the cooperative
+        // load without a per-stride bounds check.
+        #pragma unroll
+        for (int i = lane; i < total_chunks; i += 32) {
+            s_state_warp[i] = g_state_warp[i];
+        }
+    } else {
+        // Slow path: tail warp may have fewer than 32 valid envs.
+        // Each lane only loads chunks for envs idx < num_envs.
+        for (int i = lane; i < total_chunks; i += 32) {
+            int env_in_warp = i / N16;
+            int g_idx = warp_env_base + env_in_warp;
+            if (g_idx < num_envs) {
+                s_state_warp[i] = g_state_warp[i];
+            }
+        }
+    }
+    __syncwarp();
+
+    // Each thread now operates against its own env's shmem state.
+    EnvState* s_warp_base = reinterpret_cast<EnvState*>(s_state_buf + warp_id * ENVS_PER_WARP * sizeof(EnvState));
+
     if (valid) {
-        EnvState& s = states[idx];
+        EnvState& s = s_warp_base[lane];
         uint8_t* env_map = map_buffer + (size_t)idx * MAP_PACKED_SIZE;
         int action = actions[idx];
 
@@ -1313,6 +1364,24 @@ void step_only_kernel(
         if (in_bounds(s.player_r, s.player_c) && map_get(env_map, s.player_r, s.player_c) == BLK_LAVA)
             done = true;
         dones[idx] = done ? 1 : 0;
+    }
+
+    __syncwarp();
+    // Cooperative writeback of all 32 envs' state headers.
+    uint4* g_state_w = reinterpret_cast<uint4*>(&states[warp_env_base]);
+    if (warp_full) {
+        #pragma unroll
+        for (int i = lane; i < total_chunks; i += 32) {
+            g_state_w[i] = s_state_warp[i];
+        }
+    } else {
+        for (int i = lane; i < total_chunks; i += 32) {
+            int env_in_warp = i / N16;
+            int g_idx = warp_env_base + env_in_warp;
+            if (g_idx < num_envs) {
+                g_state_w[i] = s_state_warp[i];
+            }
+        }
     }
 
     // Warp-aggregated atomicAdd compaction into done_indices.

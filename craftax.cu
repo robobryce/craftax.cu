@@ -1322,7 +1322,14 @@ void step_only_kernel(
     // Per-block: 64 threads = 2 warps; 32 envs per warp.
     constexpr int WARPS_PER_BLOCK = 2;
     constexpr int ENVS_PER_WARP = 32;
-    __shared__ alignas(16) uint8_t s_state_buf[WARPS_PER_BLOCK * ENVS_PER_WARP * sizeof(EnvState)];
+    // Pad per-env shmem stride to break 32-way bank conflicts.
+    // sizeof(EnvState)=128B = 32*4 = aligns to bank 0 for all lanes.
+    // Adding 16B padding (132B... but rounded to 16B for vectorized
+    // load alignment, so 144B = 36*4 banks per env). Bank for lane L
+    // accessing offset F: ((L*36) + F/4) % 32. L*36 % 32 cycles through
+    // all 32 banks (L=0->0, L=1->4, L=2->8, ...), eliminating conflicts.
+    constexpr int ENV_STRIDE = sizeof(EnvState) + 16;  // 128 + 16 = 144
+    __shared__ alignas(16) uint8_t s_state_buf[WARPS_PER_BLOCK * ENVS_PER_WARP * ENV_STRIDE];
 
     int warp_id = threadIdx.x >> 5;
     int lane    = threadIdx.x & 31;
@@ -1335,10 +1342,12 @@ void step_only_kernel(
     // the warp's 32 EnvStates. Pattern: lane L pulls chunks at (warp_base +
     // stride*32 + L) which is byte-contiguous across the lanes within a
     // stride. Total chunks = 32 * 13 = 416, so 13 strides per warp.
+    // Each shmem env is at offset (lane * ENV_STRIDE) from warp base.
     const uint4* g_state_warp = reinterpret_cast<const uint4*>(&states[warp_env_base]);
-    uint4* s_state_warp = reinterpret_cast<uint4*>(s_state_buf + warp_id * ENVS_PER_WARP * sizeof(EnvState));
-    int total_chunks = ENVS_PER_WARP * N16;
+    uint8_t* s_warp_buf_u8 = s_state_buf + warp_id * ENVS_PER_WARP * ENV_STRIDE;
+    constexpr int STRIDE_CHUNKS = ENV_STRIDE / 16;  // 144/16 = 9
     bool warp_full = (warp_env_base + ENVS_PER_WARP <= num_envs);
+    int total_chunks = ENVS_PER_WARP * N16;  // gmem chunks count = 32*8 = 256
     if (warp_full) {
         // Fast path: all 32 envs are valid, so we can do the cooperative
         // load without a per-stride bounds check. Use __ldcs (cache-
@@ -1347,7 +1356,10 @@ void step_only_kernel(
         // env_map's per-thread per-call map_get reads.
         #pragma unroll
         for (int i = lane; i < total_chunks; i += 32) {
-            s_state_warp[i] = __ldcs(&g_state_warp[i]);
+            int env_in_warp = i / N16;
+            int chunk_in_env = i - env_in_warp * N16;
+            uint4* dst = reinterpret_cast<uint4*>(s_warp_buf_u8 + env_in_warp * ENV_STRIDE) + chunk_in_env;
+            *dst = __ldcs(&g_state_warp[i]);
         }
     } else {
         // Slow path: tail warp may have fewer than 32 valid envs.
@@ -1356,17 +1368,20 @@ void step_only_kernel(
             int env_in_warp = i / N16;
             int g_idx = warp_env_base + env_in_warp;
             if (g_idx < num_envs) {
-                s_state_warp[i] = __ldcs(&g_state_warp[i]);
+                int chunk_in_env = i - env_in_warp * N16;
+                uint4* dst = reinterpret_cast<uint4*>(s_warp_buf_u8 + env_in_warp * ENV_STRIDE) + chunk_in_env;
+                *dst = __ldcs(&g_state_warp[i]);
             }
         }
     }
     __syncwarp();
 
     // Each thread now operates against its own env's shmem state.
-    EnvState* s_warp_base = reinterpret_cast<EnvState*>(s_state_buf + warp_id * ENVS_PER_WARP * sizeof(EnvState));
+    // ENV_STRIDE-spaced layout breaks bank conflicts.
+    uint8_t* s_warp_base_u8 = s_state_buf + warp_id * ENVS_PER_WARP * ENV_STRIDE;
 
     if (valid) {
-        EnvState& s = s_warp_base[lane];
+        EnvState& s = *reinterpret_cast<EnvState*>(s_warp_base_u8 + lane * ENV_STRIDE);
         uint8_t* env_map = map_buffer + (size_t)idx * MAP_PACKED_SIZE;
         int action = actions[idx];
 
@@ -1428,14 +1443,19 @@ void step_only_kernel(
     if (warp_full) {
         #pragma unroll
         for (int i = lane; i < total_chunks; i += 32) {
-            __stwt(&g_state_w[i], s_state_warp[i]);
+            int env_in_warp = i / N16;
+            int chunk_in_env = i - env_in_warp * N16;
+            uint4* src = reinterpret_cast<uint4*>(s_warp_base_u8 + env_in_warp * ENV_STRIDE) + chunk_in_env;
+            __stwt(&g_state_w[i], *src);
         }
     } else {
         for (int i = lane; i < total_chunks; i += 32) {
             int env_in_warp = i / N16;
             int g_idx = warp_env_base + env_in_warp;
             if (g_idx < num_envs) {
-                __stwt(&g_state_w[i], s_state_warp[i]);
+                int chunk_in_env = i - env_in_warp * N16;
+                uint4* src = reinterpret_cast<uint4*>(s_warp_base_u8 + env_in_warp * ENV_STRIDE) + chunk_in_env;
+                __stwt(&g_state_w[i], *src);
             }
         }
     }

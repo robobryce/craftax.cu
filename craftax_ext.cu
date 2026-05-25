@@ -13,6 +13,7 @@ extern "C" __global__ void step_only_kernel(EnvState* states, uint8_t* map_buffe
 extern "C" __global__ void step_only_kernel_warp(EnvState* states, uint8_t* map_buffer, const int32_t* actions, float* rewards, int8_t* dones, int32_t* done_indices, int32_t* num_done, int num_envs);
 extern "C" __global__ void autoreset_obs_kernel(EnvState* states, uint8_t* map_buffer, const int8_t* dones, float* obs, int num_envs, uint64_t reset_seed);
 extern "C" __global__ void worldgen_done_kernel(EnvState* states, uint8_t* map_buffer, const int32_t* done_indices, const int32_t* num_done, int num_envs, const uint64_t* reset_seed_ptr);
+extern "C" __global__ void worldgen_done_kernel_b128(EnvState* states, uint8_t* map_buffer, const int32_t* done_indices, const int32_t* num_done, int num_envs, const uint64_t* reset_seed_ptr);
 extern "C" __global__ void obs_only_kernel(const EnvState* states, const uint8_t* map_buffer, float* obs, int num_envs, int32_t* num_done, uint64_t* reset_seed_ptr);
 extern "C" __global__ void get_maps_kernel(const uint8_t* map_buffer, int8_t* out, int num_envs);
 extern "C" __global__ void sample_prng_kernel(const EnvState* states, float* out, int num_envs, int n_per_env);
@@ -370,14 +371,43 @@ public:
                 num_envs
             );
         }
-        int wg_grid = num_envs < 256 ? num_envs : 256;
-        worldgen_done_kernel<<<wg_grid, 512, 0, stream>>>(
-            (EnvState*)states.data_ptr(),
-            (uint8_t*)map_tensor.data_ptr(),
-            done_indices.data_ptr<int32_t>(),
-            num_done.data_ptr<int32_t>(),
-            num_envs, (const uint64_t*)reset_seed_buf.data_ptr()
-        );
+        // NE-threshold dispatch for worldgen_done_kernel: avg done envs
+        // per step is ~0.27pct of num_envs (NE=4k → ~11, NE=32k → ~83).
+        // The b512 (block=512, 3 blocks/SM, 48 warps/SM) is well-suited
+        // for high NE where done count is large and big blocks parallel
+        // the 4096-cell loop. At low NE, done count is tiny (~11 at
+        // NE=4k), and big blocks waste SM occupancy budget. The b128
+        // variant uses block=128 (4 warps), 12 blocks/SM = 48 warps/SM
+        // (same warp budget) but 4x as many concurrent envs per SM.
+        //
+        // grid sizes: most blocks of grid=256 sit idle in the persistent
+        // grid-stride loop since `n = *num_done` is small. Lower grid at
+        // low NE saves graph-launch + scheduler overhead.
+        if (num_envs < 8192) {
+            // NE=4096: ~11 done envs/step. With block=128, grid=64 gives
+            // worst-case capacity of ~64 done envs per launch; matches
+            // the typical burst (10-15 done) while letting more SMs
+            // participate concurrently (each SM hosts up to 12 b128
+            // blocks vs 3 b512 blocks).
+            int wg_grid = num_envs < 32 ? num_envs : 32;
+            worldgen_done_kernel_b128<<<wg_grid, 128, 0, stream>>>(
+                (EnvState*)states.data_ptr(),
+                (uint8_t*)map_tensor.data_ptr(),
+                done_indices.data_ptr<int32_t>(),
+                num_done.data_ptr<int32_t>(),
+                num_envs, (const uint64_t*)reset_seed_buf.data_ptr()
+            );
+        } else {
+            // NE>=8192: ~80+ done envs/step → grid=256 was the original
+            // tuning (covers worst-case burst of ~250 done envs).
+            worldgen_done_kernel<<<256, 512, 0, stream>>>(
+                (EnvState*)states.data_ptr(),
+                (uint8_t*)map_tensor.data_ptr(),
+                done_indices.data_ptr<int32_t>(),
+                num_done.data_ptr<int32_t>(),
+                num_envs, (const uint64_t*)reset_seed_buf.data_ptr()
+            );
+        }
         obs_only_kernel<<<obs_grid, OBS_TILE_THREADS, OBS_TILE_SHMEM, stream>>>(
             (EnvState*)states.data_ptr(),
             (const uint8_t*)map_tensor.data_ptr(),
@@ -432,7 +462,8 @@ public:
             if (type != cudaGraphNodeTypeKernel) continue;
             cudaKernelNodeParams params{};
             if (cudaGraphKernelNodeGetParams(nodes[i], &params) != cudaSuccess) continue;
-            if (params.func == (void*)worldgen_done_kernel) {
+            if (params.func == (void*)worldgen_done_kernel ||
+                params.func == (void*)worldgen_done_kernel_b128) {
                 worldgen_node_ = nodes[i];
             } else if (params.func == (void*)step_only_kernel ||
                        params.func == (void*)step_only_kernel_warp) {

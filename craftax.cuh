@@ -129,59 +129,52 @@ __constant__ int DIR_DC[5] = {0, -1, 1, 0, 0};
 // that read non-map fields (in_bounds is computed against MAP_SIZE).
 // ============================================================
 struct __align__(16) EnvState {
-    // Player
-    int16_t player_r, player_c;
-    int8_t player_dir; // 1=LEFT,2=RIGHT,3=UP,4=DOWN
+    // Layout reordered for tight packing:
+    // - All 4-byte aligned scalars together (no padding between them).
+    // - All int16-aligned arrays together (no padding between them).
+    // - All uint8 arrays consolidated at the end (no padding between them).
+    // - 8-byte rng last (naturally aligned at multiple-of-8 offset).
 
-    // Intrinsics
-    int8_t health, food, drink, energy;
-    bool is_sleeping;
+    // ===== 4-byte aligned scalars (all packed contiguously) =====
+    // RNG: tiny xorshift64* state (8 bytes).
+    uint64_t rng;
+
+    // Packed alive-flags bitmask: bits 0-20 are mob/plant masks; bits 21-23
+    // are player_dir (1..4); bit 24 is is_sleeping.
+    uint32_t mob_plant_bm;
+
+    // Packed achievements bitmask: bit i = ACH_* defined in 0..21.
+    uint32_t achievements_bm;
+
+    int32_t timestep;
+    float light_level;
     float recover, hunger, thirst, fatigue;
+
+    // ===== int16-aligned arrays =====
+    // Mobs -- positions stored as int16 (mob arrays index into a 64x64 grid;
+    // the worldgen and decay paths place mobs slightly outside MAP_SIZE
+    // before despawn, so int8 storage would alias).
+    int16_t zombie_r[MAX_ZOMBIES], zombie_c[MAX_ZOMBIES];
+    int16_t cow_r[MAX_COWS], cow_c[MAX_COWS];
+    int16_t skel_r[MAX_SKELETONS], skel_c[MAX_SKELETONS];
+    int16_t arrow_r[MAX_ARROWS], arrow_c[MAX_ARROWS];
+    int16_t plant_r[MAX_PLANTS], plant_c[MAX_PLANTS];
+    int16_t plant_age[MAX_PLANTS];
+
+    // ===== uint8 arrays (consolidated, no padding between them) =====
+    // Player position. uint8_t suffices: 0 <= r,c < MAP_SIZE=64.
+    uint8_t player_r, player_c;
+    int8_t health, food, drink, energy;
 
     // Inventory
     int8_t inv[NUM_INVENTORY]; // wood,stone,coal,iron,diamond,sapling,wpick,spick,ipick,wsword,ssword,isword
 
-    // Mobs -- positions stored compactly, no mob_map needed
-    int16_t zombie_r[MAX_ZOMBIES], zombie_c[MAX_ZOMBIES];
-    int8_t zombie_hp[MAX_ZOMBIES], zombie_cd[MAX_ZOMBIES];
-    bool zombie_mask[MAX_ZOMBIES];
-
-    int16_t cow_r[MAX_COWS], cow_c[MAX_COWS];
-    int8_t cow_hp[MAX_COWS];
-    bool cow_mask[MAX_COWS];
-
-    int16_t skel_r[MAX_SKELETONS], skel_c[MAX_SKELETONS];
-    int8_t skel_hp[MAX_SKELETONS], skel_cd[MAX_SKELETONS];
-    bool skel_mask[MAX_SKELETONS];
-
-    int16_t arrow_r[MAX_ARROWS], arrow_c[MAX_ARROWS];
-    int8_t arrow_dr[MAX_ARROWS], arrow_dc[MAX_ARROWS];
-    bool arrow_mask[MAX_ARROWS];
-
-    // Plants
-    int16_t plant_r[MAX_PLANTS], plant_c[MAX_PLANTS];
-    int16_t plant_age[MAX_PLANTS];
-    bool plant_mask[MAX_PLANTS];
-
-    // Misc
-    float light_level;
-    // Packed achievements bitmask: bit i = ACH_* defined in 0..21. Replaces
-    // bool[22] which used 22 bytes; uint32_t is 4 bytes (saves 18 bytes per env)
-    // and matches the in-kernel uint32 already used for the warp-reduce-or
-    // diff at end-of-step. The reward path becomes __popc(new & ~old) which
-    // was already computed by the warp-cooperative path.
-    uint32_t achievements_bm;
-    int32_t timestep;
-
-    // RNG: tiny xorshift64* state (8 bytes vs Philox's 64 bytes — 56 bytes
-    // saved per env, 1.75 MB less L1/L2 working set at NE=32768). Each
-    // step-rolls call is just an XOR + 3 shifts + a multiply rather than
-    // Philox's 10-round AES-style chain or XORWOW's matrix-vector init.
-    // Statistical quality: passes BigCrush minus a few suites at 64-bit
-    // output, fine for game-mechanics rolls (validate.py PRNG checks are
-    // chi-square / lag-1 / per-env mean / stddev — see worker-1 brief-4
-    // log).
-    uint64_t rng;
+    // hp/cd values fit in 4 bits — packed into uint8 nibble pairs.
+    uint8_t zombie_hpcd[MAX_ZOMBIES];
+    uint8_t cow_hp[MAX_COWS];
+    uint8_t skel_hpcd[MAX_SKELETONS];
+    // arrow_dr/dc nibble pair, low = dr+1, high = dc+1.
+    uint8_t arrow_drc[MAX_ARROWS];
 };
 
 // ============================================================
@@ -192,6 +185,134 @@ __device__ __forceinline__ bool ach_get(const EnvState& s, int i) {
 }
 __device__ __forceinline__ void ach_set_true(EnvState& s, int i) {
     s.achievements_bm |= (1u << i);
+}
+
+// ============================================================
+// Packed mob/plant alive-flag accessors and player_dir / is_sleeping
+// accessors. Bit offsets in mob_plant_bm; MUST match the layout comment
+// on the field.
+// ============================================================
+#define ZOMBIE_MASK_BIT_OFFSET 0   // bits 0..2
+#define COW_MASK_BIT_OFFSET    3   // bits 3..5
+#define SKEL_MASK_BIT_OFFSET   6   // bits 6..7
+#define ARROW_MASK_BIT_OFFSET  8   // bits 8..10
+#define PLANT_MASK_BIT_OFFSET  11  // bits 11..20
+#define PLAYER_DIR_BIT_OFFSET  21  // bits 21..23 (3 bits, values 1..4)
+#define IS_SLEEPING_BIT_OFFSET 24  // bit 24 (1 bit)
+#define PLAYER_DIR_MASK ((uint32_t)0x7u << PLAYER_DIR_BIT_OFFSET)
+#define IS_SLEEPING_MASK ((uint32_t)0x1u << IS_SLEEPING_BIT_OFFSET)
+
+__device__ __forceinline__ int player_dir_get(const EnvState& s) {
+    return (int)((s.mob_plant_bm >> PLAYER_DIR_BIT_OFFSET) & 0x7u);
+}
+__device__ __forceinline__ void player_dir_set(EnvState& s, int v) {
+    uint32_t bm = s.mob_plant_bm;
+    bm &= ~PLAYER_DIR_MASK;
+    bm |= (((uint32_t)v) & 0x7u) << PLAYER_DIR_BIT_OFFSET;
+    s.mob_plant_bm = bm;
+}
+__device__ __forceinline__ bool is_sleeping_get(const EnvState& s) {
+    return (s.mob_plant_bm >> IS_SLEEPING_BIT_OFFSET) & 1u;
+}
+__device__ __forceinline__ void is_sleeping_set(EnvState& s, bool v) {
+    if (v) s.mob_plant_bm |= IS_SLEEPING_MASK;
+    else   s.mob_plant_bm &= ~IS_SLEEPING_MASK;
+}
+
+// zombie_hp/cd accessors via packed uint8_t nibbles (low=hp, high=cd).
+__device__ __forceinline__ int zombie_hp_get(const EnvState& s, int i) {
+    return (int)(s.zombie_hpcd[i] & 0xFu);
+}
+__device__ __forceinline__ int zombie_cd_get(const EnvState& s, int i) {
+    return (int)((s.zombie_hpcd[i] >> 4) & 0xFu);
+}
+__device__ __forceinline__ void zombie_hp_set(EnvState& s, int i, int v) {
+    uint8_t cur = s.zombie_hpcd[i];
+    s.zombie_hpcd[i] = (uint8_t)((cur & 0xF0u) | (uint8_t)(v & 0xFu));
+}
+__device__ __forceinline__ void zombie_cd_set(EnvState& s, int i, int v) {
+    uint8_t cur = s.zombie_hpcd[i];
+    s.zombie_hpcd[i] = (uint8_t)((cur & 0x0Fu) | (uint8_t)((v & 0xFu) << 4));
+}
+// signed-decrement helpers: hp -= dmg, then check if <= 0
+__device__ __forceinline__ void zombie_hp_sub(EnvState& s, int i, int dmg) {
+    int hp = zombie_hp_get(s, i) - dmg;
+    if (hp < 0) hp = 0;
+    zombie_hp_set(s, i, hp);
+}
+
+// skel_hp/cd accessors (same nibble layout).
+__device__ __forceinline__ int skel_hp_get(const EnvState& s, int i) {
+    return (int)(s.skel_hpcd[i] & 0xFu);
+}
+__device__ __forceinline__ int skel_cd_get(const EnvState& s, int i) {
+    return (int)((s.skel_hpcd[i] >> 4) & 0xFu);
+}
+__device__ __forceinline__ void skel_hp_set(EnvState& s, int i, int v) {
+    uint8_t cur = s.skel_hpcd[i];
+    s.skel_hpcd[i] = (uint8_t)((cur & 0xF0u) | (uint8_t)(v & 0xFu));
+}
+__device__ __forceinline__ void skel_cd_set(EnvState& s, int i, int v) {
+    uint8_t cur = s.skel_hpcd[i];
+    s.skel_hpcd[i] = (uint8_t)((cur & 0x0Fu) | (uint8_t)((v & 0xFu) << 4));
+}
+__device__ __forceinline__ void skel_hp_sub(EnvState& s, int i, int dmg) {
+    int hp = skel_hp_get(s, i) - dmg;
+    if (hp < 0) hp = 0;
+    skel_hp_set(s, i, hp);
+}
+
+// arrow_drc accessors. dr/dc are -1/0/+1, stored as (dr+1) in low nibble
+// (0..2) and (dc+1) in high nibble. Get returns the signed value.
+__device__ __forceinline__ int arrow_dr_get(const EnvState& s, int i) {
+    return (int)(s.arrow_drc[i] & 0xFu) - 1;
+}
+__device__ __forceinline__ int arrow_dc_get(const EnvState& s, int i) {
+    return (int)((s.arrow_drc[i] >> 4) & 0xFu) - 1;
+}
+__device__ __forceinline__ void arrow_dr_set(EnvState& s, int i, int v) {
+    uint8_t cur = s.arrow_drc[i];
+    s.arrow_drc[i] = (uint8_t)((cur & 0xF0u) | (uint8_t)((v + 1) & 0xFu));
+}
+__device__ __forceinline__ void arrow_dc_set(EnvState& s, int i, int v) {
+    uint8_t cur = s.arrow_drc[i];
+    s.arrow_drc[i] = (uint8_t)((cur & 0x0Fu) | (uint8_t)(((v + 1) & 0xFu) << 4));
+}
+
+__device__ __forceinline__ bool zombie_mask_get(const EnvState& s, int i) {
+    return (s.mob_plant_bm >> (ZOMBIE_MASK_BIT_OFFSET + i)) & 1u;
+}
+__device__ __forceinline__ void zombie_mask_set(EnvState& s, int i, bool v) {
+    uint32_t bit = 1u << (ZOMBIE_MASK_BIT_OFFSET + i);
+    if (v) s.mob_plant_bm |= bit; else s.mob_plant_bm &= ~bit;
+}
+__device__ __forceinline__ bool cow_mask_get(const EnvState& s, int i) {
+    return (s.mob_plant_bm >> (COW_MASK_BIT_OFFSET + i)) & 1u;
+}
+__device__ __forceinline__ void cow_mask_set(EnvState& s, int i, bool v) {
+    uint32_t bit = 1u << (COW_MASK_BIT_OFFSET + i);
+    if (v) s.mob_plant_bm |= bit; else s.mob_plant_bm &= ~bit;
+}
+__device__ __forceinline__ bool skel_mask_get(const EnvState& s, int i) {
+    return (s.mob_plant_bm >> (SKEL_MASK_BIT_OFFSET + i)) & 1u;
+}
+__device__ __forceinline__ void skel_mask_set(EnvState& s, int i, bool v) {
+    uint32_t bit = 1u << (SKEL_MASK_BIT_OFFSET + i);
+    if (v) s.mob_plant_bm |= bit; else s.mob_plant_bm &= ~bit;
+}
+__device__ __forceinline__ bool arrow_mask_get(const EnvState& s, int i) {
+    return (s.mob_plant_bm >> (ARROW_MASK_BIT_OFFSET + i)) & 1u;
+}
+__device__ __forceinline__ void arrow_mask_set(EnvState& s, int i, bool v) {
+    uint32_t bit = 1u << (ARROW_MASK_BIT_OFFSET + i);
+    if (v) s.mob_plant_bm |= bit; else s.mob_plant_bm &= ~bit;
+}
+__device__ __forceinline__ bool plant_mask_get(const EnvState& s, int i) {
+    return (s.mob_plant_bm >> (PLANT_MASK_BIT_OFFSET + i)) & 1u;
+}
+__device__ __forceinline__ void plant_mask_set(EnvState& s, int i, bool v) {
+    uint32_t bit = 1u << (PLANT_MASK_BIT_OFFSET + i);
+    if (v) s.mob_plant_bm |= bit; else s.mob_plant_bm &= ~bit;
 }
 
 // ============================================================
@@ -277,11 +398,11 @@ __device__ __forceinline__ int sign_i(int v) { return (v > 0) - (v < 0); }
 // Check if position has a mob (scan compact arrays instead of 64x64 map)
 __device__ __forceinline__ bool has_mob_at(const EnvState& s, int r, int c) {
     for (int i = 0; i < MAX_ZOMBIES; i++)
-        if (s.zombie_mask[i] && s.zombie_r[i] == r && s.zombie_c[i] == c) return true;
+        if (zombie_mask_get(s, i) && s.zombie_r[i] == r && s.zombie_c[i] == c) return true;
     for (int i = 0; i < MAX_COWS; i++)
-        if (s.cow_mask[i] && s.cow_r[i] == r && s.cow_c[i] == c) return true;
+        if (cow_mask_get(s, i) && s.cow_r[i] == r && s.cow_c[i] == c) return true;
     for (int i = 0; i < MAX_SKELETONS; i++)
-        if (s.skel_mask[i] && s.skel_r[i] == r && s.skel_c[i] == c) return true;
+        if (skel_mask_get(s, i) && s.skel_r[i] == r && s.skel_c[i] == c) return true;
     return false;
 }
 

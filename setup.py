@@ -17,7 +17,7 @@ setup(
             ['craftax_ext.cu'],
             extra_compile_args={
                 'nvcc': ['-O3', arch_flag, '--expt-relaxed-constexpr',
-                         '-lineinfo', '--use_fast_math'],
+                         '-lineinfo', '--use_fast_math', '-Xptxas=-v'],
             },
         ),
     ],

@@ -250,19 +250,19 @@ __device__ void generate_world(EnvState& s, uint8_t* __restrict__ map_packed, ui
         }
     }
 
-    s.player_r = center; s.player_c = center;
-    s.player_dir = 4;
+    s.player_r = (uint8_t)center; s.player_c = (uint8_t)center;
+    // mob_plant_bm contains alive flags (all zero) + player_dir + is_sleeping=0
+    s.mob_plant_bm = ((uint32_t)4u << PLAYER_DIR_BIT_OFFSET);
     s.health = 9; s.food = 9; s.drink = 9; s.energy = 9;
-    s.is_sleeping = false;
     s.recover = 0; s.hunger = 0; s.thirst = 0; s.fatigue = 0;
 
     for (int i = 0; i < NUM_INVENTORY; i++) s.inv[i] = 0;
 
-    for (int i = 0; i < MAX_ZOMBIES; i++) { s.zombie_mask[i] = false; s.zombie_hp[i] = 0; s.zombie_cd[i] = 0; }
-    for (int i = 0; i < MAX_COWS; i++) { s.cow_mask[i] = false; s.cow_hp[i] = 0; }
-    for (int i = 0; i < MAX_SKELETONS; i++) { s.skel_mask[i] = false; s.skel_hp[i] = 0; s.skel_cd[i] = 0; }
-    for (int i = 0; i < MAX_ARROWS; i++) { s.arrow_mask[i] = false; }
-    for (int i = 0; i < MAX_PLANTS; i++) { s.plant_mask[i] = false; s.plant_age[i] = 0; }
+    for (int i = 0; i < MAX_ZOMBIES; i++) { s.zombie_hpcd[i] = 0; }
+    for (int i = 0; i < MAX_COWS; i++) { s.cow_hp[i] = 0; }
+    for (int i = 0; i < MAX_SKELETONS; i++) { s.skel_hpcd[i] = 0; }
+    for (int i = 0; i < MAX_ARROWS; i++) { s.arrow_drc[i] = 0; }
+    for (int i = 0; i < MAX_PLANTS; i++) { s.plant_age[i] = 0; }
 
     s.achievements_bm = 0;
 
@@ -330,28 +330,29 @@ __device__ __forceinline__ void do_crafting(EnvState& s, const uint8_t* __restri
 }
 
 __device__ __forceinline__ void do_action(EnvState& s, uint8_t* __restrict__ map_packed, uint64_t* rng_p) {
-    int tr = s.player_r + DIR_DR[s.player_dir];
-    int tc = s.player_c + DIR_DC[s.player_dir];
+    int pdir = player_dir_get(s);
+    int tr = (int)s.player_r + DIR_DR[pdir];
+    int tc = (int)s.player_c + DIR_DC[pdir];
     if (!in_bounds(tr, tc)) return;
 
     int dmg = get_damage(s);
     bool attacked = false;
 
     for (int i = 0; i < MAX_ZOMBIES && !attacked; i++) {
-        if (s.zombie_mask[i] && s.zombie_r[i] == tr && s.zombie_c[i] == tc) {
-            s.zombie_hp[i] -= dmg;
-            if (s.zombie_hp[i] <= 0) {
-                s.zombie_mask[i] = false;
+        if (zombie_mask_get(s, i) && s.zombie_r[i] == tr && s.zombie_c[i] == tc) {
+            zombie_hp_sub(s, i, dmg);
+            if (zombie_hp_get(s, i) <= 0) {
+                zombie_mask_set(s, i, false);
                 ach_set_true(s, ACH_DEFEAT_ZOMBIE);
             }
             attacked = true;
         }
     }
     for (int i = 0; i < MAX_COWS && !attacked; i++) {
-        if (s.cow_mask[i] && s.cow_r[i] == tr && s.cow_c[i] == tc) {
+        if (cow_mask_get(s, i) && s.cow_r[i] == tr && s.cow_c[i] == tc) {
             s.cow_hp[i] -= dmg;
             if (s.cow_hp[i] <= 0) {
-                s.cow_mask[i] = false;
+                cow_mask_set(s, i, false);
                 ach_set_true(s, ACH_EAT_COW);
                 s.food = min_i(9, s.food + 6);
                 s.hunger = 0;
@@ -360,10 +361,10 @@ __device__ __forceinline__ void do_action(EnvState& s, uint8_t* __restrict__ map
         }
     }
     for (int i = 0; i < MAX_SKELETONS && !attacked; i++) {
-        if (s.skel_mask[i] && s.skel_r[i] == tr && s.skel_c[i] == tc) {
-            s.skel_hp[i] -= dmg;
-            if (s.skel_hp[i] <= 0) {
-                s.skel_mask[i] = false;
+        if (skel_mask_get(s, i) && s.skel_r[i] == tr && s.skel_c[i] == tc) {
+            skel_hp_sub(s, i, dmg);
+            if (skel_hp_get(s, i) <= 0) {
+                skel_mask_set(s, i, false);
                 ach_set_true(s, ACH_DEFEAT_SKELETON);
             }
             attacked = true;
@@ -424,7 +425,7 @@ __device__ __forceinline__ void do_action(EnvState& s, uint8_t* __restrict__ map
             s.hunger = 0;
             ach_set_true(s, ACH_EAT_PLANT);
             for (int i = 0; i < MAX_PLANTS; i++) {
-                if (s.plant_mask[i] && s.plant_r[i] == tr && s.plant_c[i] == tc) {
+                if (plant_mask_get(s, i) && s.plant_r[i] == tr && s.plant_c[i] == tc) {
                     s.plant_age[i] = 0;
                     break;
                 }
@@ -434,8 +435,9 @@ __device__ __forceinline__ void do_action(EnvState& s, uint8_t* __restrict__ map
 }
 
 __device__ __forceinline__ void place_block(EnvState& s, uint8_t* __restrict__ map_packed, int action) {
-    int tr = s.player_r + DIR_DR[s.player_dir];
-    int tc = s.player_c + DIR_DC[s.player_dir];
+    int pdir = player_dir_get(s);
+    int tr = (int)s.player_r + DIR_DR[pdir];
+    int tc = (int)s.player_c + DIR_DC[pdir];
     if (!in_bounds(tr, tc)) return;
     if (has_mob_at(s, tr, tc)) return;
 
@@ -457,9 +459,9 @@ __device__ __forceinline__ void place_block(EnvState& s, uint8_t* __restrict__ m
         map_set(map_packed, tr, tc, BLK_PLANT); s.inv[5] -= 1;
         ach_set_true(s, ACH_PLACE_PLANT);
         for (int i = 0; i < MAX_PLANTS; i++) {
-            if (!s.plant_mask[i]) {
+            if (!plant_mask_get(s, i)) {
                 s.plant_r[i] = tr; s.plant_c[i] = tc;
-                s.plant_age[i] = 0; s.plant_mask[i] = true;
+                s.plant_age[i] = 0; plant_mask_set(s, i, true);
                 break;
             }
         }
@@ -468,13 +470,13 @@ __device__ __forceinline__ void place_block(EnvState& s, uint8_t* __restrict__ m
 
 __device__ __forceinline__ void move_player(EnvState& s, const uint8_t* __restrict__ map_packed, int action) {
     if (action < 1 || action > 4) return;
-    int nr = s.player_r + DIR_DR[action];
-    int nc = s.player_c + DIR_DC[action];
-    s.player_dir = action;
+    int nr = (int)s.player_r + DIR_DR[action];
+    int nc = (int)s.player_c + DIR_DC[action];
+    player_dir_set(s, action);
     if (!in_bounds(nr, nc)) return;
     if (is_solid(map_get(map_packed, nr, nc))) return;
     if (has_mob_at(s, nr, nc)) return;
-    s.player_r = nr; s.player_c = nc;
+    s.player_r = (uint8_t)nr; s.player_c = (uint8_t)nc;
 }
 
 __device__ __forceinline__ bool can_move_mob(const EnvState& s, const uint8_t* __restrict__ map_packed, int r, int c) {
@@ -491,19 +493,20 @@ __device__ __forceinline__ void update_mobs(EnvState& s, uint8_t* __restrict__ m
     int pr = s.player_r, pc = s.player_c;
 
     for (int i = 0; i < MAX_ZOMBIES; i++) {
-        if (!s.zombie_mask[i]) continue;
+        if (!zombie_mask_get(s, i)) continue;
         int zr = s.zombie_r[i], zc = s.zombie_c[i];
         int dist = l1_dist(zr, zc, pr, pc);
 
-        if (dist >= MOB_DESPAWN_DIST) { s.zombie_mask[i] = false; continue; }
+        if (dist >= MOB_DESPAWN_DIST) { zombie_mask_set(s, i, false); continue; }
 
-        if (dist <= 1 && s.zombie_cd[i] <= 0) {
-            int dmg = s.is_sleeping ? 7 : 2;
+        int zcd = zombie_cd_get(s, i);
+        if (dist <= 1 && zcd <= 0) {
+            int dmg = is_sleeping_get(s) ? 7 : 2;
             s.health -= dmg;
-            s.zombie_cd[i] = 5;
-            s.is_sleeping = false;
+            zcd = 5;
+            is_sleeping_set(s, false);
         }
-        s.zombie_cd[i] = max_i(0, s.zombie_cd[i] - 1);
+        zombie_cd_set(s, i, max_i(0, zcd - 1));
 
         int dr = 0, dc = 0;
         if (dist < 10 && rand_f(rng_p) < 0.75f) {
@@ -523,11 +526,11 @@ __device__ __forceinline__ void update_mobs(EnvState& s, uint8_t* __restrict__ m
     }
 
     for (int i = 0; i < MAX_COWS; i++) {
-        if (!s.cow_mask[i]) continue;
+        if (!cow_mask_get(s, i)) continue;
         int cr = s.cow_r[i], cc = s.cow_c[i];
         int dist = l1_dist(cr, cc, pr, pc);
 
-        if (dist >= MOB_DESPAWN_DIST) { s.cow_mask[i] = false; continue; }
+        if (dist >= MOB_DESPAWN_DIST) { cow_mask_set(s, i, false); continue; }
 
         int d = rand_int(rng_p, 8);
         if (d < 4) {
@@ -540,26 +543,28 @@ __device__ __forceinline__ void update_mobs(EnvState& s, uint8_t* __restrict__ m
     }
 
     for (int i = 0; i < MAX_SKELETONS; i++) {
-        if (!s.skel_mask[i]) continue;
+        if (!skel_mask_get(s, i)) continue;
         int sr = s.skel_r[i], sc = s.skel_c[i];
         int dist = l1_dist(sr, sc, pr, pc);
 
-        if (dist >= MOB_DESPAWN_DIST) { s.skel_mask[i] = false; continue; }
+        if (dist >= MOB_DESPAWN_DIST) { skel_mask_set(s, i, false); continue; }
 
-        if (dist >= 4 && dist <= 5 && s.skel_cd[i] <= 0) {
+        int scd = skel_cd_get(s, i);
+        if (dist >= 4 && dist <= 5 && scd <= 0) {
             for (int a = 0; a < MAX_ARROWS; a++) {
-                if (!s.arrow_mask[a]) {
-                    s.arrow_mask[a] = true;
+                if (!arrow_mask_get(s, a)) {
+                    arrow_mask_set(s, a, true);
                     s.arrow_r[a] = sr; s.arrow_c[a] = sc;
                     int adr = abs(pr - sr), adc = abs(pc - sc);
-                    s.arrow_dr[a] = (adr > 0) ? sign_i(pr - sr) : 0;
-                    s.arrow_dc[a] = (adc > 0) ? sign_i(pc - sc) : 0;
+                    int adr_v = (adr > 0) ? sign_i(pr - sr) : 0;
+                    int adc_v = (adc > 0) ? sign_i(pc - sc) : 0;
+                    s.arrow_drc[a] = (uint8_t)(((adr_v + 1) & 0xFu) | (((adc_v + 1) & 0xFu) << 4));
                     break;
                 }
             }
-            s.skel_cd[i] = 4;
+            scd = 4;
         }
-        s.skel_cd[i] = max_i(0, s.skel_cd[i] - 1);
+        skel_cd_set(s, i, max_i(0, scd - 1));
 
         int dr = 0, dc = 0;
         bool random_move = rand_f(rng_p) < 0.15f;
@@ -591,21 +596,21 @@ __device__ __forceinline__ void update_mobs(EnvState& s, uint8_t* __restrict__ m
     }
 
     for (int i = 0; i < MAX_ARROWS; i++) {
-        if (!s.arrow_mask[i]) continue;
-        int nr = s.arrow_r[i] + s.arrow_dr[i];
-        int nc = s.arrow_c[i] + s.arrow_dc[i];
+        if (!arrow_mask_get(s, i)) continue;
+        int nr = s.arrow_r[i] + arrow_dr_get(s, i);
+        int nc = s.arrow_c[i] + arrow_dc_get(s, i);
 
-        if (!in_bounds(nr, nc)) { s.arrow_mask[i] = false; continue; }
+        if (!in_bounds(nr, nc)) { arrow_mask_set(s, i, false); continue; }
         int8_t blk = map_get(map_packed, nr, nc);
         if (is_solid(blk) && blk != BLK_WATER) {
             if (blk == BLK_FURNACE || blk == BLK_TABLE) map_set(map_packed, nr, nc, BLK_PATH);
-            s.arrow_mask[i] = false;
+            arrow_mask_set(s, i, false);
             continue;
         }
         if (nr == pr && nc == pc) {
             s.health -= 2;
-            s.is_sleeping = false;
-            s.arrow_mask[i] = false;
+            is_sleeping_set(s, false);
+            arrow_mask_set(s, i, false);
             continue;
         }
         s.arrow_r[i] = nr; s.arrow_c[i] = nc;
@@ -615,10 +620,11 @@ __device__ __forceinline__ void update_mobs(EnvState& s, uint8_t* __restrict__ m
 __device__ __forceinline__ void spawn_mobs(EnvState& s, const uint8_t* __restrict__ map_packed, uint64_t* rng_p) {
     int pr = s.player_r, pc = s.player_c;
 
-    int n_cows = 0, n_zombies = 0, n_skels = 0;
-    for (int i = 0; i < MAX_COWS; i++) n_cows += s.cow_mask[i];
-    for (int i = 0; i < MAX_ZOMBIES; i++) n_zombies += s.zombie_mask[i];
-    for (int i = 0; i < MAX_SKELETONS; i++) n_skels += s.skel_mask[i];
+    // Counts via __popc on the packed bitmask, masked to each mob type's bits.
+    uint32_t bm = s.mob_plant_bm;
+    int n_zombies = __popc((bm >> ZOMBIE_MASK_BIT_OFFSET) & ((1u << MAX_ZOMBIES) - 1u));
+    int n_cows    = __popc((bm >> COW_MASK_BIT_OFFSET)    & ((1u << MAX_COWS) - 1u));
+    int n_skels   = __popc((bm >> SKEL_MASK_BIT_OFFSET)   & ((1u << MAX_SKELETONS) - 1u));
 
     auto try_spawn = [&](int min_dist, int max_dist, bool need_grass, bool need_path, int* out_r, int* out_c) -> bool {
         for (int attempts = 0; attempts < 20; attempts++) {
@@ -642,8 +648,8 @@ __device__ __forceinline__ void spawn_mobs(EnvState& s, const uint8_t* __restric
         int r, c;
         if (try_spawn(3, MOB_DESPAWN_DIST, true, false, &r, &c)) {
             for (int i = 0; i < MAX_COWS; i++) {
-                if (!s.cow_mask[i]) {
-                    s.cow_mask[i] = true; s.cow_r[i] = r; s.cow_c[i] = c; s.cow_hp[i] = 3;
+                if (!cow_mask_get(s, i)) {
+                    cow_mask_set(s, i, true); s.cow_r[i] = r; s.cow_c[i] = c; s.cow_hp[i] = 3;
                     break;
                 }
             }
@@ -655,9 +661,9 @@ __device__ __forceinline__ void spawn_mobs(EnvState& s, const uint8_t* __restric
         int r, c;
         if (try_spawn(9, MOB_DESPAWN_DIST, false, false, &r, &c)) {
             for (int i = 0; i < MAX_ZOMBIES; i++) {
-                if (!s.zombie_mask[i]) {
-                    s.zombie_mask[i] = true; s.zombie_r[i] = r; s.zombie_c[i] = c;
-                    s.zombie_hp[i] = 5; s.zombie_cd[i] = 0;
+                if (!zombie_mask_get(s, i)) {
+                    zombie_mask_set(s, i, true); s.zombie_r[i] = r; s.zombie_c[i] = c;
+                    s.zombie_hpcd[i] = 5; // hp=5, cd=0
                     break;
                 }
             }
@@ -668,9 +674,9 @@ __device__ __forceinline__ void spawn_mobs(EnvState& s, const uint8_t* __restric
         int r, c;
         if (try_spawn(9, MOB_DESPAWN_DIST, false, true, &r, &c)) {
             for (int i = 0; i < MAX_SKELETONS; i++) {
-                if (!s.skel_mask[i]) {
-                    s.skel_mask[i] = true; s.skel_r[i] = r; s.skel_c[i] = c;
-                    s.skel_hp[i] = 3; s.skel_cd[i] = 0;
+                if (!skel_mask_get(s, i)) {
+                    skel_mask_set(s, i, true); s.skel_r[i] = r; s.skel_c[i] = c;
+                    s.skel_hpcd[i] = 3; // hp=3, cd=0
                     break;
                 }
             }
@@ -680,7 +686,7 @@ __device__ __forceinline__ void spawn_mobs(EnvState& s, const uint8_t* __restric
 
 __device__ __forceinline__ void update_plants(EnvState& s, uint8_t* __restrict__ map_packed) {
     for (int i = 0; i < MAX_PLANTS; i++) {
-        if (!s.plant_mask[i]) continue;
+        if (!plant_mask_get(s, i)) continue;
         s.plant_age[i]++;
         if (s.plant_age[i] >= 600) {
             int r = s.plant_r[i], c = s.plant_c[i];
@@ -692,13 +698,15 @@ __device__ __forceinline__ void update_plants(EnvState& s, uint8_t* __restrict__
 }
 
 __device__ __forceinline__ void update_intrinsics(EnvState& s, int action) {
-    if (action == ACT_SLEEP && s.energy < 9) s.is_sleeping = true;
-    if (s.energy >= 9 && s.is_sleeping) {
-        s.is_sleeping = false;
+    bool sleeping = is_sleeping_get(s);
+    if (action == ACT_SLEEP && s.energy < 9) sleeping = true;
+    if (s.energy >= 9 && sleeping) {
+        sleeping = false;
         ach_set_true(s, ACH_WAKE_UP);
     }
+    is_sleeping_set(s, sleeping);
 
-    float sleep_mul = s.is_sleeping ? 0.5f : 1.0f;
+    float sleep_mul = sleeping ? 0.5f : 1.0f;
 
     s.hunger += sleep_mul;
     if (s.hunger > 25.0f) { s.food--; s.hunger = 0; }
@@ -706,14 +714,14 @@ __device__ __forceinline__ void update_intrinsics(EnvState& s, int action) {
     s.thirst += sleep_mul;
     if (s.thirst > 20.0f) { s.drink--; s.thirst = 0; }
 
-    if (s.is_sleeping) s.fatigue -= 1.0f;
+    if (sleeping) s.fatigue -= 1.0f;
     else s.fatigue += 1.0f;
     if (s.fatigue > 30.0f) { s.energy--; s.fatigue = 0; }
     if (s.fatigue < -10.0f) { s.energy = min_i(s.energy + 1, 9); s.fatigue = 0; }
 
-    bool all_needs = (s.food > 0) && (s.drink > 0) && (s.energy > 0 || s.is_sleeping);
-    if (all_needs) s.recover += s.is_sleeping ? 2.0f : 1.0f;
-    else s.recover += s.is_sleeping ? -0.5f : -1.0f;
+    bool all_needs = (s.food > 0) && (s.drink > 0) && (s.energy > 0 || sleeping);
+    if (all_needs) s.recover += sleeping ? 2.0f : 1.0f;
+    else s.recover += sleeping ? -0.5f : -1.0f;
     if (s.recover > 25.0f) { s.health = min_i(s.health + 1, 9); s.recover = 0; }
     if (s.recover < -15.0f) { s.health--; s.recover = 0; }
 }
@@ -767,16 +775,16 @@ __device__ __forceinline__ void compute_cell_infos_tile(
         if (inb) {
             #pragma unroll
             for (int j = 0; j < MAX_ZOMBIES; j++)
-                if (s.zombie_mask[j] && s.zombie_r[j] == r && s.zombie_c[j] == c) mob |= 1;
+                if (zombie_mask_get(s, j) && s.zombie_r[j] == r && s.zombie_c[j] == c) mob |= 1;
             #pragma unroll
             for (int j = 0; j < MAX_COWS; j++)
-                if (s.cow_mask[j] && s.cow_r[j] == r && s.cow_c[j] == c) mob |= 2;
+                if (cow_mask_get(s, j) && s.cow_r[j] == r && s.cow_c[j] == c) mob |= 2;
             #pragma unroll
             for (int j = 0; j < MAX_SKELETONS; j++)
-                if (s.skel_mask[j] && s.skel_r[j] == r && s.skel_c[j] == c) mob |= 4;
+                if (skel_mask_get(s, j) && s.skel_r[j] == r && s.skel_c[j] == c) mob |= 4;
             #pragma unroll
             for (int j = 0; j < MAX_ARROWS; j++)
-                if (s.arrow_mask[j] && s.arrow_r[j] == r && s.arrow_c[j] == c) mob |= 8;
+                if (arrow_mask_get(s, j) && s.arrow_r[j] == r && s.arrow_c[j] == c) mob |= 8;
         }
         cells[cell].blk = blk;
         cells[cell].mob_mask = mob;
@@ -810,11 +818,11 @@ __device__ __forceinline__ float build_observation_value_cached(
         return (float)v / 10.0f;
     } else if (i < OBS_LIGHT_OFF) {
         int d = i - OBS_DIR_OFF + 1;  // 1..4
-        return (s.player_dir == d) ? 1.0f : 0.0f;
+        return (player_dir_get(s) == d) ? 1.0f : 0.0f;
     } else if (i == OBS_LIGHT_OFF) {
         return s.light_level;
     } else /* i == OBS_SLEEP_OFF */ {
-        return s.is_sleeping ? 1.0f : 0.0f;
+        return is_sleeping_get(s) ? 1.0f : 0.0f;
     }
 }
 
@@ -853,11 +861,11 @@ __device__ __forceinline__ float tail_feature_value(
         return (float)v / 10.0f;
     } else if (i < OBS_LIGHT_OFF) {
         int d = i - OBS_DIR_OFF + 1;  // 1..4
-        return (s.player_dir == d) ? 1.0f : 0.0f;
+        return (player_dir_get(s) == d) ? 1.0f : 0.0f;
     } else if (i == OBS_LIGHT_OFF) {
         return s.light_level;
     } else /* i == OBS_SLEEP_OFF */ {
-        return s.is_sleeping ? 1.0f : 0.0f;
+        return is_sleeping_get(s) ? 1.0f : 0.0f;
     }
 }
 
@@ -960,7 +968,7 @@ __device__ __forceinline__ void build_observation(const EnvState& s, const uint8
     bool z_m[MAX_ZOMBIES];
     #pragma unroll
     for (int i = 0; i < MAX_ZOMBIES; i++) {
-        z_m[i] = s.zombie_mask[i];
+        z_m[i] = zombie_mask_get(s, i);
         z_r[i] = s.zombie_r[i];
         z_c[i] = s.zombie_c[i];
     }
@@ -968,7 +976,7 @@ __device__ __forceinline__ void build_observation(const EnvState& s, const uint8
     bool cow_m[MAX_COWS];
     #pragma unroll
     for (int i = 0; i < MAX_COWS; i++) {
-        cow_m[i] = s.cow_mask[i];
+        cow_m[i] = cow_mask_get(s, i);
         cow_r[i] = s.cow_r[i];
         cow_c[i] = s.cow_c[i];
     }
@@ -976,7 +984,7 @@ __device__ __forceinline__ void build_observation(const EnvState& s, const uint8
     bool sk_m[MAX_SKELETONS];
     #pragma unroll
     for (int i = 0; i < MAX_SKELETONS; i++) {
-        sk_m[i] = s.skel_mask[i];
+        sk_m[i] = skel_mask_get(s, i);
         sk_r[i] = s.skel_r[i];
         sk_c[i] = s.skel_c[i];
     }
@@ -984,7 +992,7 @@ __device__ __forceinline__ void build_observation(const EnvState& s, const uint8
     bool ar_m[MAX_ARROWS];
     #pragma unroll
     for (int i = 0; i < MAX_ARROWS; i++) {
-        ar_m[i] = s.arrow_mask[i];
+        ar_m[i] = arrow_mask_get(s, i);
         ar_r[i] = s.arrow_r[i];
         ar_c[i] = s.arrow_c[i];
     }
@@ -1027,11 +1035,12 @@ __device__ __forceinline__ void build_observation(const EnvState& s, const uint8
     W((float)s.drink / 10.0f);
     W((float)s.energy / 10.0f);
 
+    int pdir = player_dir_get(s);
     for (int d = 1; d <= 4; d++)
-        W((s.player_dir == d) ? 1.0f : 0.0f);
+        W((pdir == d) ? 1.0f : 0.0f);
 
     W(s.light_level);
-    W(s.is_sleeping ? 1.0f : 0.0f);
+    W(is_sleeping_get(s) ? 1.0f : 0.0f);
 }
 
 // ============================================================
@@ -1185,7 +1194,7 @@ void step_only_kernel_warp(
     if (lane == 0) {
         int action = actions[env_idx];
 
-        if (s.is_sleeping) action = ACT_NOOP;
+        if (is_sleeping_get(s)) action = ACT_NOOP;
 
         // Hoist s.rng into a register-resident local so per-call read-
         // modify-write traffic to shared memory disappears.
@@ -1325,7 +1334,7 @@ void step_only_kernel(
         // achievements is now a uint32_t bitmask in the struct, so just read it.
         uint32_t old_ach_mask = s.achievements_bm;
 
-        if (s.is_sleeping) action = ACT_NOOP;
+        if (is_sleeping_get(s)) action = ACT_NOOP;
 
         // Hoist s.rng into a register-resident local so per-call read-modify-
         // write traffic to global memory disappears. xorshift64* updates are
@@ -1657,45 +1666,42 @@ void worldgen_done_kernel_impl(
         // Lane 32 (start of warp 1) handles the rng + scalars.
         if (tid == 32) {
             s.rng = rng_seed64(reset_seed, (uint64_t)env_seed_id);
-            s.player_r = center; s.player_c = center;
-            s.player_dir = 4;
+            // Scalars and player position. Bool/int8 lone scalars are
+            // cheap to write serially; the bulk arrays go in parallel
+            // below this branch.
+            s.player_r = (uint8_t)center; s.player_c = (uint8_t)center;
+            // mob_plant_bm contains alive flags + player_dir + is_sleeping.
+            // Set the whole word: alive bits = 0, player_dir = 4, sleep = 0.
+            s.mob_plant_bm = ((uint32_t)4u << PLAYER_DIR_BIT_OFFSET);
             s.health = 9; s.food = 9; s.drink = 9; s.energy = 9;
-            s.is_sleeping = false;
             s.recover = 0; s.hunger = 0; s.thirst = 0; s.fatigue = 0;
             s.timestep = 0;
             s.light_level = 1.0f;
         }
 
         // Parallelize the bulk inventory/mob/plant/achievement zero-init
-        // across the whole block. Each location is a distinct memory
-        // address so we can interleave writes with the tid==0 branch
-        // above without any sync. The total work is < 60 small writes
-        // per env, but at 256 threads we cover them in 1 stride per
-        // array. Combined with the pack pass below, the only explicit
-        // sync is the post-pack barrier so all this work is amortised
-        // against the pack-pass write latency.
-        // Note: tid==0 is doing serial work in the branch above
-        // (diamond fixup + scalar writes), so start parallel writes
-        // from tid >= 1.
+        // across the whole block.
         if (tid >= 1 && tid <= NUM_INVENTORY) s.inv[tid - 1] = 0;
         if (tid >= 1 && tid <= MAX_ZOMBIES) {
             int i = tid - 1;
-            s.zombie_mask[i] = false; s.zombie_hp[i] = 0; s.zombie_cd[i] = 0;
+            s.zombie_hpcd[i] = 0;
         }
         if (tid >= 1 && tid <= MAX_COWS) {
             int i = tid - 1;
-            s.cow_mask[i] = false; s.cow_hp[i] = 0;
+            s.cow_hp[i] = 0;
         }
         if (tid >= 1 && tid <= MAX_SKELETONS) {
             int i = tid - 1;
-            s.skel_mask[i] = false; s.skel_hp[i] = 0; s.skel_cd[i] = 0;
+            s.skel_hpcd[i] = 0;
         }
-        if (tid >= 1 && tid <= MAX_ARROWS) s.arrow_mask[tid - 1] = false;
+        if (tid >= 1 && tid <= MAX_ARROWS) s.arrow_drc[tid - 1] = 0;
         if (tid >= 1 && tid <= MAX_PLANTS) {
             int i = tid - 1;
-            s.plant_mask[i] = false; s.plant_age[i] = 0;
+            s.plant_age[i] = 0;
         }
-        if (tid == 1) s.achievements_bm = 0;
+        // Note: s.mob_plant_bm was already set by tid==0 above to encode
+        // player_dir=4 (with all alive bits + is_sleeping = 0).
+        if (tid == 1) { s.achievements_bm = 0; }
         __syncthreads();
 
         // (4) Cooperative pack pass: pack s_map's 4096 unpacked bytes into
@@ -1843,7 +1849,7 @@ extern "C" __global__ void step_kernel(
     int old_health = s.health;
     uint32_t old_ach_mask = s.achievements_bm;
 
-    if (s.is_sleeping) action = ACT_NOOP;
+    if (is_sleeping_get(s)) action = ACT_NOOP;
 
     uint64_t local_rng = s.rng;
 

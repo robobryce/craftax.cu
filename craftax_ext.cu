@@ -384,13 +384,12 @@ public:
         // grid-stride loop since `n = *num_done` is small. Lower grid at
         // low NE saves graph-launch + scheduler overhead.
         if (num_envs < 8192) {
-            // NE=4096: ~11 done envs/step. With block=128, grid=64 gives
-            // worst-case capacity of ~64 done envs per launch; matches
-            // the typical burst (10-15 done) while letting more SMs
-            // participate concurrently (each SM hosts up to 12 b128
-            // blocks vs 3 b512 blocks).
-            int wg_grid = num_envs < 32 ? num_envs : 32;
-            worldgen_done_kernel_b128<<<wg_grid, 128, 0, stream>>>(
+            // NE=4096: ~11 done envs/step, max ~30. Lower grid from 256
+            // to 64 (keeping b512 since it does 8 cells/thread vs 32
+            // for b128). 64 blocks covers worst-case burst with margin
+            // and saves graph-launch + scheduler overhead from 192
+            // mostly-idle blocks.
+            worldgen_done_kernel<<<64, 512, 0, stream>>>(
                 (EnvState*)states.data_ptr(),
                 (uint8_t*)map_tensor.data_ptr(),
                 done_indices.data_ptr<int32_t>(),

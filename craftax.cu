@@ -1438,14 +1438,21 @@ __device__ __forceinline__ float wang_uniform(uint32_t key) {
 // Driven by a CUB-compacted done_indices buffer: blocks beyond num_done
 // early-exit. Eliminates the warp-divergent worldgen path that pinned
 // autoreset_obs_kernel runtime to a single env's serial generate_world.
-// __launch_bounds__(512, 3): 512 threads/block (16 warps) for higher
-// per-block warp count, 3 blocks/SM = 48 active warps/SM (Hopper
-// theoretical max for 16-warp blocks). Brief-5 found this gives
-// +0.8pct NE=4k vs (256, 4). Wider blocks halve per-thread cell
-// loop iterations (4096/512 = 8 cells/thread vs 16) and give the
-// warp scheduler more eligible warps to hide barrier-stall latency.
-extern "C" __global__ __launch_bounds__(512, 3)
-void worldgen_done_kernel(
+//
+// Templated on BLOCK_SIZE so different NE points can dispatch different
+// launch shapes. At high NE (done-count > grid budget) wider blocks
+// (512 threads, 16 warps) hide latency well. At low NE (done-count
+// is small, ~40 envs) smaller blocks (128 threads, 4 warps) give the
+// SM more concurrent active envs which fits the H100's 132 SMs much
+// better — fewer threads/block lifts the Block Limit Registers from 3
+// to ~12, allowing 4x more concurrent done envs per SM.
+//
+// Brief-5 originally found block=512 the best for NE=32k (where done
+// count spikes to ~300 and grid budget=256). Brief-14 splits the
+// dispatch: block=512 at high NE (>=8192), block=128 at low NE (<8192).
+template<int BLOCK_SIZE>
+__device__ __forceinline__
+void worldgen_done_kernel_impl(
     EnvState* states, uint8_t* map_buffer, const int32_t* __restrict__ done_indices,
     const int32_t* __restrict__ num_done,
     int num_envs, const uint64_t* __restrict__ reset_seed_ptr
@@ -1453,7 +1460,7 @@ void worldgen_done_kernel(
     uint64_t reset_seed = *reset_seed_ptr;
     int n = *num_done;
     int tid = threadIdx.x;
-    int bsz = blockDim.x;
+    constexpr int bsz = BLOCK_SIZE;
 
     // Layer-major (cos, sin) pairs in shared memory, INTERLEAVED as
     // float2: per env we precompute once and reuse them across the
@@ -1610,35 +1617,46 @@ void worldgen_done_kernel(
         // across the block below this branch. The diamond fixup writes
         // operate on the unpacked shmem map; the final pack pass packs
         // both the sweep results and the fixup byte into s.map_packed.
-        if (tid == 0) {
-            // Player spawn cell GRASS write moved into the cell loop above.
-
-            // Diamond fixup (rare). Use Wang hash for the (r,c) probe
-            // sequence — uniform draws are all that's required, and Wang
-            // hash avoids the expensive XORWOW skipahead path entirely.
-            if (!s_has_diamond) {
-                uint32_t fb = angle_base ^ 0xC2B2AE3Du;
-                for (int attempts = 0; attempts < 1000; attempts++) {
-                    uint32_t key = fb + (uint32_t)attempts * 0x9E3779B9u;
-                    uint32_t h1 = wang_hash_u32(key);
-                    uint32_t h2 = wang_hash_u32(key ^ 0x6FFFFFFFu);
-                    int r = (int)(h1 & 63);  // MAP_SIZE = 64
-                    int c = (int)(h2 & 63);
-                    if (s_map[r * MAP_SIZE + c] == BLK_STONE) {
+        // Diamond fixup (rare ~1%) parallelized across warp 0's 32 lanes.
+        // Each lane probes a different (r,c) per attempt iter; warp ballot
+        // identifies the first lane (lowest lane id) that finds a stone
+        // cell, and that lane writes BLK_DIAMOND. With 32 lanes per
+        // attempt, expected attempts to land on stone drop from ~3 (Wang
+        // hash on probabilistic STONE coverage) to ~1.
+        if ((tid >> 5) == 0 && !s_has_diamond) {
+            int lane = tid & 31;
+            uint32_t fb = angle_base ^ 0xC2B2AE3Du;
+            // Up to 1000/32 = 32 attempt iters. In typical cases 1 iter
+            // finds a stone (warp covers 32 candidates).
+            bool done_fixup = false;
+            #pragma unroll 1
+            for (int attempt_iter = 0; attempt_iter < 32; attempt_iter++) {
+                int attempt_id = attempt_iter * 32 + lane;
+                uint32_t key = fb + (uint32_t)attempt_id * 0x9E3779B9u;
+                uint32_t h1 = wang_hash_u32(key);
+                uint32_t h2 = wang_hash_u32(key ^ 0x6FFFFFFFu);
+                int r = (int)(h1 & 63);
+                int c = (int)(h2 & 63);
+                bool match = (s_map[r * MAP_SIZE + c] == BLK_STONE);
+                unsigned mask = __ballot_sync(0xffffffff, match);
+                if (mask != 0) {
+                    int first_lane = __ffs(mask) - 1;
+                    if (lane == first_lane) {
                         s_map[r * MAP_SIZE + c] = (uint8_t)BLK_DIAMOND;
-                        break;
                     }
+                    done_fixup = true;
+                    break;
                 }
             }
+            (void)done_fixup;
+        }
 
-            // Persist the env's RNG state for subsequent step calls. The
-            // splitmix64 mixer is a few ALU ops vs curand_init's matrix
-            // multiplies; happens once per env (not per angle/cell).
+        // Persist the env's RNG state and per-env scalars from a different
+        // warp/lane than the diamond fixup so warp 0 isn't blocked on
+        // the fixup (rare-fast-path) before doing the scalar writes.
+        // Lane 32 (start of warp 1) handles the rng + scalars.
+        if (tid == 32) {
             s.rng = rng_seed64(reset_seed, (uint64_t)env_seed_id);
-
-            // Scalars and player position. Bool/int8 lone scalars are
-            // cheap to write serially; the bulk arrays go in parallel
-            // below this branch.
             s.player_r = center; s.player_c = center;
             s.player_dir = 4;
             s.health = 9; s.food = 9; s.drink = 9; s.energy = 9;
@@ -1706,6 +1724,33 @@ void worldgen_done_kernel(
         }
         __syncthreads();
     }
+}
+
+// Block=512 variant (16 warps, 3 blocks/SM = 48 warps/SM = 75pct theoretical).
+// Used at high NE (>=8192) where done-count is ~300 and the grid is
+// budgeted at 256 blocks.
+extern "C" __global__ __launch_bounds__(512, 3)
+void worldgen_done_kernel(
+    EnvState* states, uint8_t* map_buffer, const int32_t* __restrict__ done_indices,
+    const int32_t* __restrict__ num_done,
+    int num_envs, const uint64_t* __restrict__ reset_seed_ptr
+) {
+    worldgen_done_kernel_impl<512>(states, map_buffer, done_indices,
+                                   num_done, num_envs, reset_seed_ptr);
+}
+
+// Block=128 variant (4 warps, 12 blocks/SM = 48 warps/SM = 75pct theoretical).
+// Used at low NE (<8192) where done-count is ~40 and the SM is
+// underused — smaller blocks let the H100 host 4x more concurrent
+// done envs per SM (12 vs 3 blocks/SM at the register limit).
+extern "C" __global__ __launch_bounds__(128, 12)
+void worldgen_done_kernel_b128(
+    EnvState* states, uint8_t* map_buffer, const int32_t* __restrict__ done_indices,
+    const int32_t* __restrict__ num_done,
+    int num_envs, const uint64_t* __restrict__ reset_seed_ptr
+) {
+    worldgen_done_kernel_impl<128>(states, map_buffer, done_indices,
+                                   num_done, num_envs, reset_seed_ptr);
 }
 
 // Auto-reset kernel: only runs on done envs, then builds obs for ALL envs.

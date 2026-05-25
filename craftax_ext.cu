@@ -385,10 +385,10 @@ public:
         // low NE saves graph-launch + scheduler overhead.
         if (num_envs < 8192) {
             // NE=4096: ~11 done envs/step, max ~30. Lower grid from 256
-            // to 64 (keeping b512 since it does 8 cells/thread vs 32
-            // for b128). 64 blocks covers worst-case burst with margin
-            // and saves graph-launch + scheduler overhead from 192
-            // mostly-idle blocks.
+            // to 64 (keeping b512). 64 blocks covers worst-case bursts
+            // with margin and saves graph-launch + scheduler overhead
+            // from 192 mostly-idle blocks. Tested 32 (regressed -1pct
+            // when done-count exceeded 32) and 128 (marginal).
             worldgen_done_kernel<<<64, 512, 0, stream>>>(
                 (EnvState*)states.data_ptr(),
                 (uint8_t*)map_tensor.data_ptr(),

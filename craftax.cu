@@ -1181,12 +1181,20 @@ void step_only_kernel_warp(
     uint32_t old_ach_mask = s.achievements_bm;
     int old_health = s.health;
 
+    // Read action once and gate the expensive cooperative is_near_block
+    // scan on whether action will actually use it. Saves 16 map_get LDGs
+    // on ~65pct of steps where action is outside the MAKE_* range.
+    int action_bc = actions[env_idx];
+    if (is_sleeping_get(s)) action_bc = ACT_NOOP;
+    bool needs_crafting = (action_bc >= ACT_MAKE_WOOD_PICK && action_bc <= ACT_MAKE_IRON_SWORD);
+
     // Phase: cooperative is_near_block(BLK_TABLE) and (BLK_FURNACE).
     // 8 lanes each check 1 of 8 neighbors; __any_sync gives the OR.
-    // Saves the two 8-iter serial scans inside lane 0's do_crafting.
+    // Skipped entirely when action isn't a MAKE_* — saves 8 map_get LDGs
+    // on ~65pct of steps.
     bool near_table = false;
     bool near_furnace = false;
-    {
+    if (needs_crafting) {
         int pr = s.player_r, pc = s.player_c;
         bool table_match = false;
         bool furnace_match = false;
@@ -1219,15 +1227,15 @@ void step_only_kernel_warp(
     // for the cooperative atomicAdd compaction at end-of-block.
     __shared__ int s_done;
     if (lane == 0) {
-        int action = actions[env_idx];
-
-        if (is_sleeping_get(s)) action = ACT_NOOP;
+        int action = action_bc;  // already broadcast above
 
         // Hoist s.rng into a register-resident local so per-call read-
         // modify-write traffic to shared memory disappears.
         uint64_t local_rng = s.rng;
 
-        do_crafting_with_near(s, action, near_table, near_furnace);
+        if (needs_crafting) {
+            do_crafting_with_near(s, action, near_table, near_furnace);
+        }
         if (action == ACT_DO) do_action(s, env_map, &local_rng);
         if (action >= ACT_PLACE_STONE && action <= ACT_PLACE_PLANT) place_block(s, env_map, action);
         move_player(s, env_map, action);
@@ -1368,7 +1376,12 @@ void step_only_kernel(
         // 5-15 calls per step depending on action and mob configuration).
         uint64_t local_rng = s.rng;
 
-        do_crafting(s, env_map, action);
+        // Skip do_crafting (which scans 8 neighbors twice for table+furnace)
+        // when action is outside the MAKE_* range. ~65pct of actions don't
+        // craft, so this saves 16 map_get scans on most steps.
+        if (action >= ACT_MAKE_WOOD_PICK && action <= ACT_MAKE_IRON_SWORD) {
+            do_crafting(s, env_map, action);
+        }
         if (action == ACT_DO) do_action(s, env_map, &local_rng);
         if (action >= ACT_PLACE_STONE && action <= ACT_PLACE_PLANT) place_block(s, env_map, action);
         move_player(s, env_map, action);

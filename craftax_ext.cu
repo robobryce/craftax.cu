@@ -15,6 +15,7 @@ extern "C" __global__ void autoreset_obs_kernel(EnvState* states, uint8_t* map_b
 extern "C" __global__ void worldgen_done_kernel(EnvState* states, uint8_t* map_buffer, const int32_t* done_indices, const int32_t* num_done, int num_envs, const uint64_t* reset_seed_ptr);
 extern "C" __global__ void worldgen_done_kernel_b128(EnvState* states, uint8_t* map_buffer, const int32_t* done_indices, const int32_t* num_done, int num_envs, const uint64_t* reset_seed_ptr);
 extern "C" __global__ void obs_only_kernel(const EnvState* states, const uint8_t* map_buffer, float* obs, int num_envs, int32_t* num_done, uint64_t* reset_seed_ptr);
+extern "C" __global__ void obs_only_kernel_staged(const EnvState* states, const uint8_t* map_buffer, float* obs, int num_envs, int32_t* num_done, uint64_t* reset_seed_ptr);
 extern "C" __global__ void get_maps_kernel(const uint8_t* map_buffer, int8_t* out, int num_envs);
 extern "C" __global__ void sample_prng_kernel(const EnvState* states, float* out, int num_envs, int n_per_env);
 
@@ -407,14 +408,32 @@ public:
                 num_envs, (const uint64_t*)reset_seed_buf.data_ptr()
             );
         }
-        obs_only_kernel<<<obs_grid, OBS_TILE_THREADS, OBS_TILE_SHMEM, stream>>>(
-            (EnvState*)states.data_ptr(),
-            (const uint8_t*)map_tensor.data_ptr(),
-            obs_storage.data_ptr<float>(),
-            num_envs,
-            num_done.data_ptr<int32_t>(),
-            (uint64_t*)reset_seed_buf.data_ptr()
-        );
+        // NE-threshold dispatch for obs_only_kernel:
+        //  - At NE<=8192 the per-block staging overhead exceeds the L1->LDS
+        //    savings (small per-block compute window).
+        //  - At NE>8192 the compute window is large enough to amortize the
+        //    staging cost; the L1TEX inefficiency (only 2.3 of 32 bytes
+        //    per sector utilized) makes shmem staging a net win.
+        constexpr int OBS_STAGE_THRESHOLD = 8192;
+        if (num_envs <= OBS_STAGE_THRESHOLD) {
+            obs_only_kernel<<<obs_grid, OBS_TILE_THREADS, OBS_TILE_SHMEM, stream>>>(
+                (EnvState*)states.data_ptr(),
+                (const uint8_t*)map_tensor.data_ptr(),
+                obs_storage.data_ptr<float>(),
+                num_envs,
+                num_done.data_ptr<int32_t>(),
+                (uint64_t*)reset_seed_buf.data_ptr()
+            );
+        } else {
+            obs_only_kernel_staged<<<obs_grid, OBS_TILE_THREADS, OBS_TILE_SHMEM, stream>>>(
+                (EnvState*)states.data_ptr(),
+                (const uint8_t*)map_tensor.data_ptr(),
+                obs_storage.data_ptr<float>(),
+                num_envs,
+                num_done.data_ptr<int32_t>(),
+                (uint64_t*)reset_seed_buf.data_ptr()
+            );
+        }
     }
 
 #if CRAFTAX_STEP_USE_GRAPH

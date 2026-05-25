@@ -1851,8 +1851,13 @@ void autoreset_obs_kernel(
 // __launch_bounds__(64, 16): 64 threads/block (2 warps) per env. Brief-8
 // finding: TILE_SIZE=64 doubles concurrent warps per block while still
 // keeping 1 env per block; achieved occupancy 36->61pct vs block=32.
-extern "C" __global__ __launch_bounds__(64, 16)
-void obs_only_kernel(
+// Templated obs-only kernel impl: STAGE_STATE picks shmem-stage vs gmem.
+// At low NE the per-block staging overhead exceeds the L1->LDS savings,
+// so STAGE_STATE=false is preferred. At high NE compute amortizes the
+// overhead and L1->LDS savings dominate.
+template<bool STAGE_STATE>
+__device__ __forceinline__
+void obs_only_kernel_impl(
     const EnvState* __restrict__ states, const uint8_t* __restrict__ map_buffer,
     float* obs, int num_envs,
     int32_t* __restrict__ num_done,
@@ -1876,9 +1881,51 @@ void obs_only_kernel(
 
     if (env_idx >= num_envs) return;
 
-    // 'obs' is (num_envs, OBS_DIM_PADDED) with 16-byte aligned rows.
-    build_observation_tile_v4<64>(states[env_idx], env_map,
-        obs + (size_t)env_idx * OBS_DIM_PADDED, s_obs_cells, tid);
+    if constexpr (STAGE_STATE) {
+        // Cooperative LDG.128 stage of the EnvState into shmem.
+        // Per-block fixed cost; pays off at high NE where per-block compute
+        // is high relative to staging overhead.
+        constexpr int N16 = sizeof(EnvState) / 16;
+        static_assert(sizeof(EnvState) % 16 == 0, "EnvState must be 16-byte multiple");
+        __shared__ alignas(16) uint8_t s_state_buf[sizeof(EnvState)];
+        if (tid < N16) {
+            uint4* dst = reinterpret_cast<uint4*>(s_state_buf);
+            const uint4* src = reinterpret_cast<const uint4*>(&states[env_idx]);
+            dst[tid] = __ldcs(&src[tid]);
+        }
+        __syncthreads();
+        const EnvState& s = *reinterpret_cast<const EnvState*>(s_state_buf);
+        build_observation_tile_v4<64>(s, env_map,
+            obs + (size_t)env_idx * OBS_DIM_PADDED, s_obs_cells, tid);
+    } else {
+        // 'obs' is (num_envs, OBS_DIM_PADDED) with 16-byte aligned rows.
+        build_observation_tile_v4<64>(states[env_idx], env_map,
+            obs + (size_t)env_idx * OBS_DIM_PADDED, s_obs_cells, tid);
+    }
+}
+
+// Default obs_only_kernel: gmem reads (preferred at low NE).
+extern "C" __global__ __launch_bounds__(64, 16)
+void obs_only_kernel(
+    const EnvState* __restrict__ states, const uint8_t* __restrict__ map_buffer,
+    float* obs, int num_envs,
+    int32_t* __restrict__ num_done,
+    uint64_t* __restrict__ reset_seed_ptr
+) {
+    obs_only_kernel_impl<false>(states, map_buffer, obs, num_envs,
+                                 num_done, reset_seed_ptr);
+}
+
+// Staged variant: shmem-stage EnvState (preferred at high NE).
+extern "C" __global__ __launch_bounds__(64, 16)
+void obs_only_kernel_staged(
+    const EnvState* __restrict__ states, const uint8_t* __restrict__ map_buffer,
+    float* obs, int num_envs,
+    int32_t* __restrict__ num_done,
+    uint64_t* __restrict__ reset_seed_ptr
+) {
+    obs_only_kernel_impl<true>(states, map_buffer, obs, num_envs,
+                                num_done, reset_seed_ptr);
 }
 
 // Combined step kernel (for backward compat)

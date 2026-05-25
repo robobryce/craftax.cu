@@ -151,17 +151,23 @@ struct __align__(16) EnvState {
     float recover, hunger, thirst, fatigue;
 
     // ===== int16-aligned arrays =====
-    // Mobs -- positions stored as int16 (mob arrays index into a 64x64 grid;
-    // the worldgen and decay paths place mobs slightly outside MAP_SIZE
-    // before despawn, so int8 storage would alias).
-    int16_t zombie_r[MAX_ZOMBIES], zombie_c[MAX_ZOMBIES];
-    int16_t cow_r[MAX_COWS], cow_c[MAX_COWS];
-    int16_t skel_r[MAX_SKELETONS], skel_c[MAX_SKELETONS];
-    int16_t arrow_r[MAX_ARROWS], arrow_c[MAX_ARROWS];
-    int16_t plant_r[MAX_PLANTS], plant_c[MAX_PLANTS];
+    // plant_age stays int16 (values up to 600, exceeds uint8 range).
     int16_t plant_age[MAX_PLANTS];
 
     // ===== uint8 arrays (consolidated, no padding between them) =====
+    // All mob/arrow/plant positions store r,c as uint8_t (0..63 = MAP_SIZE-1).
+    // can_move_mob() gates moves through in_bounds(); arrows that step
+    // out-of-bounds despawn before storing nr/nc; spawn_mobs draws coords
+    // via rand_int(MAP_SIZE). So coordinates are always 0..63 — uint8
+    // is sufficient and the comparison-against-out-of-window-r/c paths
+    // remain correct (uint8 wraps to >63 / 0 for negative or >=64 inputs,
+    // but no mob exists at those coords so == comparisons always miss).
+    uint8_t zombie_r[MAX_ZOMBIES], zombie_c[MAX_ZOMBIES];
+    uint8_t cow_r[MAX_COWS], cow_c[MAX_COWS];
+    uint8_t skel_r[MAX_SKELETONS], skel_c[MAX_SKELETONS];
+    uint8_t arrow_r[MAX_ARROWS], arrow_c[MAX_ARROWS];
+    uint8_t plant_r[MAX_PLANTS], plant_c[MAX_PLANTS];
+
     // Player position. uint8_t suffices: 0 <= r,c < MAP_SIZE=64.
     uint8_t player_r, player_c;
     int8_t health, food, drink, energy;

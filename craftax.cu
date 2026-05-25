@@ -1064,7 +1064,7 @@ extern "C" __global__ void reset_kernel(
 // to ~100 percent at NE=4096 (Achieved Occupancy was 2.97 percent
 // pre-change). Shared mem usage 2288 bytes/block; H100 228 KB/SM gives
 // 32 blocks/SM headroom independent of shmem.
-extern "C" __global__ __launch_bounds__(32, 32)
+extern "C" __global__ __launch_bounds__(32, 48)
 void step_only_kernel_warp(
     EnvState* states, const int32_t* actions,
     float* rewards, int8_t* dones,

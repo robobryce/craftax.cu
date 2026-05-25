@@ -975,6 +975,7 @@ extern "C" __global__ __launch_bounds__(32, 32)
 void step_only_kernel_warp(
     EnvState* states, const int32_t* actions,
     float* rewards, int8_t* dones,
+    int32_t* __restrict__ done_indices, int32_t* __restrict__ num_done,
     int num_envs
 ) {
     int env_idx = blockIdx.x;
@@ -1003,6 +1004,9 @@ void step_only_kernel_warp(
 
     EnvState& s = *reinterpret_cast<EnvState*>(s_state_buf);
 
+    // Lane 0 publishes done into shared memory so all 32 lanes see it
+    // for the cooperative atomicAdd compaction at end-of-block.
+    __shared__ int s_done;
     if (lane == 0) {
         int action = actions[env_idx];
 
@@ -1045,6 +1049,7 @@ void step_only_kernel_warp(
         if (in_bounds(s.player_r, s.player_c) && map_get(s, s.player_r, s.player_c) == BLK_LAVA)
             done = true;
         dones[env_idx] = done ? 1 : 0;
+        s_done = done ? 1 : 0;
     }
 
     // Cooperative writeback: 32 lanes, 16-byte stores back to gmem.
@@ -1053,6 +1058,13 @@ void step_only_kernel_warp(
     #pragma unroll
     for (int i = lane; i < N16; i += 32) {
         g_state_w[i] = s_state_u4[i];
+    }
+
+    // Atomic compaction into done_indices. Replaces cub::DeviceSelect.
+    // Only one env per block so only lane 0 needs to atomicAdd.
+    if (lane == 0 && s_done) {
+        int slot = atomicAdd(num_done, 1);
+        done_indices[slot] = env_idx;
     }
 }
 
@@ -1064,57 +1076,83 @@ extern "C" __global__ __launch_bounds__(64, 16)
 void step_only_kernel(
     EnvState* states, const int32_t* actions,
     float* rewards, int8_t* dones,
+    int32_t* __restrict__ done_indices, int32_t* __restrict__ num_done,
     int num_envs
 ) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= num_envs) return;
+    bool valid = (idx < num_envs);
+    bool done = false;
 
-    EnvState& s = states[idx];
-    int action = actions[idx];
+    if (valid) {
+        EnvState& s = states[idx];
+        int action = actions[idx];
 
-    int old_health = s.health;
-    bool old_ach[NUM_ACHIEVEMENTS];
-    for (int i = 0; i < NUM_ACHIEVEMENTS; i++) old_ach[i] = s.achievements[i];
+        int old_health = s.health;
+        bool old_ach[NUM_ACHIEVEMENTS];
+        for (int i = 0; i < NUM_ACHIEVEMENTS; i++) old_ach[i] = s.achievements[i];
 
-    if (s.is_sleeping) action = ACT_NOOP;
+        if (s.is_sleeping) action = ACT_NOOP;
 
-    // Hoist s.rng into a register-resident local so per-call read-modify-
-    // write traffic to global memory disappears. xorshift64* updates are
-    // 3 XOR-shifts + 1 mul on a single uint64_t — keeping it in a register
-    // saves one global LD+ST pair on every rand_f / rand_int (currently
-    // 5-15 calls per step depending on action and mob configuration).
-    uint64_t local_rng = s.rng;
+        // Hoist s.rng into a register-resident local so per-call read-modify-
+        // write traffic to global memory disappears. xorshift64* updates are
+        // 3 XOR-shifts + 1 mul on a single uint64_t — keeping it in a register
+        // saves one global LD+ST pair on every rand_f / rand_int (currently
+        // 5-15 calls per step depending on action and mob configuration).
+        uint64_t local_rng = s.rng;
 
-    do_crafting(s, action);
-    if (action == ACT_DO) do_action(s, &local_rng);
-    if (action >= ACT_PLACE_STONE && action <= ACT_PLACE_PLANT) place_block(s, action);
-    move_player(s, action);
-    update_mobs(s, &local_rng);
-    spawn_mobs(s, &local_rng);
-    update_plants(s);
-    update_intrinsics(s, actions[idx]);
+        do_crafting(s, action);
+        if (action == ACT_DO) do_action(s, &local_rng);
+        if (action >= ACT_PLACE_STONE && action <= ACT_PLACE_PLANT) place_block(s, action);
+        move_player(s, action);
+        update_mobs(s, &local_rng);
+        spawn_mobs(s, &local_rng);
+        update_plants(s);
+        update_intrinsics(s, actions[idx]);
 
-    // Persist rng state back to global EnvState for subsequent steps.
-    s.rng = local_rng;
+        // Persist rng state back to global EnvState for subsequent steps.
+        s.rng = local_rng;
 
-    for (int i = 0; i < NUM_INVENTORY; i++)
-        s.inv[i] = clamp_i(s.inv[i], 0, 9);
+        for (int i = 0; i < NUM_INVENTORY; i++)
+            s.inv[i] = clamp_i(s.inv[i], 0, 9);
 
-    s.timestep++;
-    float t_frac = fmodf((float)s.timestep / (float)DAY_LENGTH, 1.0f) + 0.3f;
-    float cos_val = __cosf(3.14159265f * t_frac);
-    s.light_level = 1.0f - fabsf(cos_val * cos_val * cos_val);
+        s.timestep++;
+        float t_frac = fmodf((float)s.timestep / (float)DAY_LENGTH, 1.0f) + 0.3f;
+        float cos_val = __cosf(3.14159265f * t_frac);
+        s.light_level = 1.0f - fabsf(cos_val * cos_val * cos_val);
 
-    float ach_reward = 0;
-    for (int i = 0; i < NUM_ACHIEVEMENTS; i++)
-        ach_reward += (float)(s.achievements[i] && !old_ach[i]);
-    float health_reward = (float)(s.health - old_health) * 0.1f;
-    rewards[idx] = ach_reward + health_reward;
+        float ach_reward = 0;
+        for (int i = 0; i < NUM_ACHIEVEMENTS; i++)
+            ach_reward += (float)(s.achievements[i] && !old_ach[i]);
+        float health_reward = (float)(s.health - old_health) * 0.1f;
+        rewards[idx] = ach_reward + health_reward;
 
-    bool done = (s.timestep >= MAX_TIMESTEPS) || (s.health <= 0);
-    if (in_bounds(s.player_r, s.player_c) && map_get(s, s.player_r, s.player_c) == BLK_LAVA)
-        done = true;
-    dones[idx] = done ? 1 : 0;
+        done = (s.timestep >= MAX_TIMESTEPS) || (s.health <= 0);
+        if (in_bounds(s.player_r, s.player_c) && map_get(s, s.player_r, s.player_c) == BLK_LAVA)
+            done = true;
+        dones[idx] = done ? 1 : 0;
+    }
+
+    // Warp-aggregated atomicAdd compaction into done_indices.
+    // Replaces cub::DeviceSelect::Flagged + DeviceCompactInit (~5us/step).
+    // Each warp does ONE atomicAdd; lanes within the warp use __ballot_sync
+    // + __popc to compute their slot offsets. Bounded contention since
+    // typical num_done is ~0.2% of num_envs at steady state.
+    bool need_emit = done && valid;
+    unsigned mask = __ballot_sync(0xFFFFFFFFu, need_emit);
+    if (mask) {
+        int leader = __ffs(mask) - 1;
+        int lane = threadIdx.x & 31;
+        int rank = __popc(mask & ((1u << lane) - 1u));
+        int base = 0;
+        if (lane == leader) {
+            base = atomicAdd(num_done, __popc(mask));
+        }
+        // Broadcast base from leader to all lanes
+        base = __shfl_sync(0xFFFFFFFFu, base, leader);
+        if (need_emit) {
+            done_indices[base + rank] = idx;
+        }
+    }
 }
 
 // Wang-hash: deterministic 32-bit -> 32-bit hash. Underlies wang_uniform
@@ -1152,8 +1190,9 @@ extern "C" __global__ __launch_bounds__(256, 4)
 void worldgen_done_kernel(
     EnvState* states, const int32_t* __restrict__ done_indices,
     const int32_t* __restrict__ num_done,
-    int num_envs, uint64_t reset_seed
+    int num_envs, const uint64_t* __restrict__ reset_seed_ptr
 ) {
+    uint64_t reset_seed = *reset_seed_ptr;
     int n = *num_done;
     int tid = threadIdx.x;
     int bsz = blockDim.x;
@@ -1434,13 +1473,26 @@ void autoreset_obs_kernel(
 // footprint that won't bottleneck occupancy.
 extern "C" __global__ __launch_bounds__(32, 32)
 void obs_only_kernel(
-    const EnvState* __restrict__ states, float* obs, int num_envs
+    const EnvState* __restrict__ states, float* obs, int num_envs,
+    int32_t* __restrict__ num_done,
+    uint64_t* __restrict__ reset_seed_ptr
 ) {
     extern __shared__ CellInfo s_obs_cells[];
 
     int env_idx = blockIdx.x;
-    if (env_idx >= num_envs) return;
     int tid = threadIdx.x;
+
+    // Block 0 lane 0 advances reset_seed_ptr (for next step's worldgen
+    // kernel) and resets num_done to 0 (for next step's atomicAdd
+    // compaction). Together these eliminate two per-step host-side ops:
+    //   - cudaMemsetAsync(num_done) graph-node insertion
+    //   - cudaGraphExecKernelNodeSetParams(worldgen) per-step host call
+    if (env_idx == 0 && tid == 0) {
+        *num_done = 0;
+        *reset_seed_ptr += 1000000ULL;
+    }
+
+    if (env_idx >= num_envs) return;
 
     // 'obs' is (num_envs, OBS_DIM_PADDED) with 16-byte aligned rows.
     build_observation_tile_v4<32>(states[env_idx],

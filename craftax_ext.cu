@@ -9,11 +9,11 @@
 // Forward declare kernels
 extern "C" __global__ void reset_kernel(EnvState* states, float* obs, int num_envs, uint64_t seed);
 extern "C" __global__ void step_kernel(EnvState* states, const int32_t* actions, float* obs, float* rewards, int8_t* dones, int num_envs, uint64_t reset_seed);
-extern "C" __global__ void step_only_kernel(EnvState* states, const int32_t* actions, float* rewards, int8_t* dones, int num_envs);
-extern "C" __global__ void step_only_kernel_warp(EnvState* states, const int32_t* actions, float* rewards, int8_t* dones, int num_envs);
+extern "C" __global__ void step_only_kernel(EnvState* states, const int32_t* actions, float* rewards, int8_t* dones, int32_t* done_indices, int32_t* num_done, int num_envs);
+extern "C" __global__ void step_only_kernel_warp(EnvState* states, const int32_t* actions, float* rewards, int8_t* dones, int32_t* done_indices, int32_t* num_done, int num_envs);
 extern "C" __global__ void autoreset_obs_kernel(EnvState* states, const int8_t* dones, float* obs, int num_envs, uint64_t reset_seed);
-extern "C" __global__ void worldgen_done_kernel(EnvState* states, const int32_t* done_indices, const int32_t* num_done, int num_envs, uint64_t reset_seed);
-extern "C" __global__ void obs_only_kernel(const EnvState* states, float* obs, int num_envs);
+extern "C" __global__ void worldgen_done_kernel(EnvState* states, const int32_t* done_indices, const int32_t* num_done, int num_envs, const uint64_t* reset_seed_ptr);
+extern "C" __global__ void obs_only_kernel(const EnvState* states, float* obs, int num_envs, int32_t* num_done, uint64_t* reset_seed_ptr);
 extern "C" __global__ void get_maps_kernel(const EnvState* states, int8_t* out, int num_envs);
 extern "C" __global__ void sample_prng_kernel(const EnvState* states, float* out, int num_envs, int n_per_env);
 
@@ -54,12 +54,14 @@ public:
     torch::Tensor dones;
     // Compaction buffers for the split-kernel autoreset path:
     //   done_indices[0..num_done) — env-ids of envs flagged done last step
-    //   num_done                  — single int32 written by cub::DeviceSelect::Flagged
-    //   cub_temp                  — opaque scratch buffer for cub::DeviceSelect::Flagged
+    //   num_done                  — single int32 written by step_only_kernel atomicAdd
+    //   reset_seed_buf            — single uint64 advanced by obs_only_kernel each step
     torch::Tensor done_indices;
     torch::Tensor num_done;
-    torch::Tensor cub_temp;
-    size_t cub_temp_bytes;
+    // Device-side reset_seed counter, advanced by obs_only_kernel each
+    // step. Stable pointer means worldgen_done_kernel doesn't need a
+    // per-step cudaGraphExecKernelNodeSetParams host call.
+    torch::Tensor reset_seed_buf;
     int num_envs;
     uint64_t seed;
     uint64_t step_count;
@@ -116,11 +118,11 @@ public:
     // Persistent storage backing the kernelParams pointer-array stored
     // inside cudaKernelNodeParams. We only mutate the reset_seed slot;
     // the pointer-arg slots are stable for the env's lifetime.
-    EnvState*       wg_arg_states_     = nullptr;
-    const int32_t*  wg_arg_done_idx_   = nullptr;
-    const int32_t*  wg_arg_num_done_   = nullptr;
-    int             wg_arg_num_envs_   = 0;
-    uint64_t        wg_arg_reset_seed_ = 0;
+    EnvState*       wg_arg_states_         = nullptr;
+    const int32_t*  wg_arg_done_idx_       = nullptr;
+    const int32_t*  wg_arg_num_done_       = nullptr;
+    int             wg_arg_num_envs_       = 0;
+    const uint64_t* wg_arg_reset_seed_ptr_ = nullptr;
     void* wg_kernel_args_[5] = {nullptr};
     cudaKernelNodeParams wg_kparams_{};
     // Captured-step kernel node + its parameters. We patch the
@@ -133,8 +135,10 @@ public:
     const int32_t*  so_arg_actions_  = nullptr;
     float*          so_arg_rewards_  = nullptr;
     int8_t*         so_arg_dones_    = nullptr;
+    int32_t*        so_arg_done_idx_ = nullptr;
+    int32_t*        so_arg_num_done_ = nullptr;
     int             so_arg_num_envs_ = 0;
-    void* so_kernel_args_[5] = {nullptr};
+    void* so_kernel_args_[7] = {nullptr};
     cudaKernelNodeParams so_kparams_{};
     // Cached pointer of the most recent user actions. If the next
     // step's actions.data_ptr() matches we skip the
@@ -160,19 +164,11 @@ public:
         dones = torch::zeros({num_envs}, opts_i8);
         done_indices = torch::zeros({num_envs}, opts_i32);
         num_done = torch::zeros({1}, opts_i32);
-
-        // Pre-query CUB temp storage once. Size depends only on num_items,
-        // so it is stable for the env's lifetime.
-        cub_temp_bytes = 0;
-        thrust::counting_iterator<int32_t> ids(0);
-        cub::DeviceSelect::Flagged(
-            nullptr, cub_temp_bytes,
-            ids,
-            (const int8_t*)nullptr,
-            (int32_t*)nullptr,
-            (int32_t*)nullptr,
-            (int64_t)num_envs);
-        cub_temp = torch::zeros({(int64_t)cub_temp_bytes}, opts_byte);
+        // Device-side reset_seed counter. Initialised to seed + 1e6 (the
+        // value the FIRST worldgen_done_kernel will read); obs_only_kernel
+        // increments after each step. Pointer is stable across replays.
+        auto opts_i64 = torch::TensorOptions().dtype(torch::kInt64).device(torch::kCUDA);
+        reset_seed_buf = torch::full({1}, (int64_t)(seed + 1000000ULL), opts_i64);
 
 #if CRAFTAX_STEP_USE_GRAPH
         // Dedicated stream for capture/replay (legacy default stream
@@ -223,16 +219,33 @@ public:
             num_envs, seed
         );
         step_count = 0;
+        // Reset the device-side reset_seed counter to its initial value
+        // (matching what the first step's worldgen would compute).
+        int64_t init_val = (int64_t)(seed + 1000000ULL);
+        cudaMemcpyAsync(reset_seed_buf.data_ptr(), &init_val, sizeof(int64_t),
+                        cudaMemcpyHostToDevice, stream);
+        // Also reset num_done to 0 so the first step's atomicAdd starts fresh.
+        cudaMemsetAsync(num_done.data_ptr<int32_t>(), 0, sizeof(int32_t), stream);
         return obs;
     }
 
-    // Launch the 3-kernel + cub split-kernel sequence on the given
-    // stream. Reads actions from `actions_ptr`. Used both during
-    // graph capture (stream is in capture mode) and from the eager
-    // fallback path.
+    // Launch the 3-kernel split-kernel sequence on the given stream.
+    // Reads actions from `actions_ptr`. Used both during graph capture
+    // (stream is in capture mode) and from the eager fallback path.
+    //
+    // No more cub::DeviceSelect call: step_only_kernel does atomicAdd
+    // compaction directly into done_indices, so the host launches only
+    // 3 kernels per step (step -> worldgen -> obs) and the captured
+    // graph has no DeviceCompactInit nodes.
+    //
+    // No more cudaMemsetAsync(num_done, 0) here: obs_only_kernel resets
+    // num_done at end of each step. Initial state set in ctor / reset().
+    //
+    // No more reset_seed parameter: reset_seed lives in reset_seed_buf
+    // (a device int64 advanced by obs_only_kernel each step) and is
+    // read by worldgen_done_kernel via reset_seed_ptr.
     void launch_split_kernels(cudaStream_t stream,
-                              const int32_t* actions_ptr,
-                              uint64_t reset_seed) {
+                              const int32_t* actions_ptr) {
         // Two step kernels with different layouts:
         //  - step_only_kernel_warp: block=32 warp-per-env, smem-stages
         //    one EnvState per warp; lane 0 runs the serial step against
@@ -257,6 +270,8 @@ public:
                 actions_ptr,
                 rewards.data_ptr<float>(),
                 dones.data_ptr<int8_t>(),
+                done_indices.data_ptr<int32_t>(),
+                num_done.data_ptr<int32_t>(),
                 num_envs
             );
         } else {
@@ -267,40 +282,38 @@ public:
                 actions_ptr,
                 rewards.data_ptr<float>(),
                 dones.data_ptr<int8_t>(),
+                done_indices.data_ptr<int32_t>(),
+                num_done.data_ptr<int32_t>(),
                 num_envs
             );
         }
-        thrust::counting_iterator<int32_t> ids(0);
-        cub::DeviceSelect::Flagged(
-            cub_temp.data_ptr(), cub_temp_bytes,
-            ids,
-            dones.data_ptr<int8_t>(),
-            done_indices.data_ptr<int32_t>(),
-            num_done.data_ptr<int32_t>(),
-            (int64_t)num_envs,
-            stream);
         int wg_grid = num_envs < 256 ? num_envs : 256;
         worldgen_done_kernel<<<wg_grid, 256, 0, stream>>>(
             (EnvState*)states.data_ptr(),
             done_indices.data_ptr<int32_t>(),
             num_done.data_ptr<int32_t>(),
-            num_envs, reset_seed
+            num_envs, (const uint64_t*)reset_seed_buf.data_ptr()
         );
         obs_only_kernel<<<obs_grid, OBS_TILE_THREADS, OBS_TILE_SHMEM, stream>>>(
             (EnvState*)states.data_ptr(),
             obs_storage.data_ptr<float>(),
-            num_envs
+            num_envs,
+            num_done.data_ptr<int32_t>(),
+            (uint64_t*)reset_seed_buf.data_ptr()
         );
     }
 
 #if CRAFTAX_STEP_USE_GRAPH
     // Build the captured graph by stream-capturing
-    // launch_split_kernels on graph_stream_ with the initial
-    // reset_seed. Identifies the worldgen_done_kernel node by walking
-    // the captured graph and matching the function symbol; caches that
-    // handle so subsequent steps can patch reset_seed without
-    // re-walking. Called lazily on the first step() invocation.
-    void build_graph(const int32_t* initial_actions_ptr, uint64_t initial_reset_seed) {
+    // launch_split_kernels on graph_stream_. Identifies the
+    // step_only_kernel node by walking the captured graph and matching
+    // the function symbol; caches that handle so we can patch
+    // actions when the user passes a tensor with a different data_ptr.
+    //
+    // The worldgen_done_kernel node no longer needs per-step patching:
+    // its reset_seed is read from a stable device pointer that
+    // obs_only_kernel advances each step.
+    void build_graph(const int32_t* initial_actions_ptr) {
         // Begin capture. ThreadLocal mode keeps the capture local to
         // this host thread — torch's caching allocator can do
         // allocations on side streams in other threads, which would
@@ -309,18 +322,14 @@ public:
             cudaStreamBeginCapture(graph_stream_, cudaStreamCaptureModeThreadLocal),
             "cudaStreamBeginCapture failed");
 
-        launch_split_kernels(graph_stream_,
-                             initial_actions_ptr,
-                             initial_reset_seed);
+        launch_split_kernels(graph_stream_, initial_actions_ptr);
 
         CRAFTAX_CHECK_CUDA(
             cudaStreamEndCapture(graph_stream_, &graph_),
             "cudaStreamEndCapture failed");
 
-        // Walk the captured graph to find the step_only_kernel and
-        // worldgen_done_kernel nodes. Match by function symbol —
-        // DeviceSelect::Flagged inserts internal kernel nodes too,
-        // so positional indexing would be brittle.
+        // Walk the captured graph to find the step_only_kernel node.
+        // Match by function symbol so positional indexing is robust.
         size_t num_nodes = 0;
         CRAFTAX_CHECK_CUDA(
             cudaGraphGetNodes(graph_, nullptr, &num_nodes),
@@ -345,46 +354,27 @@ public:
                 step_node_ = nodes[i];
             }
         }
-        TORCH_CHECK(worldgen_node_ != nullptr,
-                    "did not find worldgen_done_kernel node in captured graph");
         TORCH_CHECK(step_node_ != nullptr,
                     "did not find step_only_kernel node in captured graph");
 
-        // Pre-fill the worldgen kernel-node params we'll patch every
-        // step. Pointer-args are stable for the env's lifetime; only
-        // wg_arg_reset_seed_ is updated by the per-step path.
-        wg_arg_states_     = (EnvState*)states.data_ptr();
-        wg_arg_done_idx_   = done_indices.data_ptr<int32_t>();
-        wg_arg_num_done_   = num_done.data_ptr<int32_t>();
-        wg_arg_num_envs_   = num_envs;
-        wg_arg_reset_seed_ = initial_reset_seed;
-        wg_kernel_args_[0] = &wg_arg_states_;
-        wg_kernel_args_[1] = &wg_arg_done_idx_;
-        wg_kernel_args_[2] = &wg_arg_num_done_;
-        wg_kernel_args_[3] = &wg_arg_num_envs_;
-        wg_kernel_args_[4] = &wg_arg_reset_seed_;
-
-        int wg_grid_dim = num_envs < 256 ? num_envs : 256;
-        wg_kparams_.func           = (void*)worldgen_done_kernel;
-        wg_kparams_.gridDim        = dim3(wg_grid_dim, 1, 1);
-        wg_kparams_.blockDim       = dim3(256, 1, 1);
-        wg_kparams_.sharedMemBytes = 0;
-        wg_kparams_.kernelParams   = wg_kernel_args_;
-        wg_kparams_.extra          = nullptr;
-
         // Pre-fill the step_only kernel-node params we'll patch when
         // the user passes an actions tensor with a different data_ptr.
-        // signature: step_only_kernel(states, actions, rewards, dones, num_envs)
+        // signature: step_only_kernel(states, actions, rewards, dones,
+        //                              done_indices, num_done, num_envs)
         so_arg_states_   = (EnvState*)states.data_ptr();
         so_arg_actions_  = initial_actions_ptr;
         so_arg_rewards_  = rewards.data_ptr<float>();
         so_arg_dones_    = dones.data_ptr<int8_t>();
+        so_arg_done_idx_ = done_indices.data_ptr<int32_t>();
+        so_arg_num_done_ = num_done.data_ptr<int32_t>();
         so_arg_num_envs_ = num_envs;
         so_kernel_args_[0] = &so_arg_states_;
         so_kernel_args_[1] = &so_arg_actions_;
         so_kernel_args_[2] = &so_arg_rewards_;
         so_kernel_args_[3] = &so_arg_dones_;
-        so_kernel_args_[4] = &so_arg_num_envs_;
+        so_kernel_args_[4] = &so_arg_done_idx_;
+        so_kernel_args_[5] = &so_arg_num_done_;
+        so_kernel_args_[6] = &so_arg_num_envs_;
 
         // Match launch_split_kernels' threshold-based kernel choice.
         constexpr int WARP_THRESHOLD = 8192;
@@ -437,10 +427,12 @@ public:
                 "cudaStreamWaitEvent(graph_stream_) failed");
 
             // 2. Build the graph on the first step. Subsequent steps
-            //    patch step_only's actions ptr (only when changed)
-            //    and worldgen's reset_seed, then replay. No memcpy.
+            //    patch step_only's actions ptr only when changed; the
+            //    worldgen's reset_seed comes from a device pointer that
+            //    obs_only_kernel advances each step (no per-step host
+            //    cudaGraphExecKernelNodeSetParams call needed).
             if (!graph_initialized_) {
-                build_graph(user_actions, reset_seed);
+                build_graph(user_actions);
                 CRAFTAX_CHECK_CUDA(
                     cudaGraphLaunch(graph_exec_, graph_stream_),
                     "cudaGraphLaunch (initial) failed");
@@ -453,11 +445,6 @@ public:
                         "cudaGraphExecKernelNodeSetParams(step) failed");
                     last_actions_ptr_ = user_actions;
                 }
-                wg_arg_reset_seed_ = reset_seed;
-                CRAFTAX_CHECK_CUDA(
-                    cudaGraphExecKernelNodeSetParams(
-                        graph_exec_, worldgen_node_, &wg_kparams_),
-                    "cudaGraphExecKernelNodeSetParams(worldgen) failed");
                 CRAFTAX_CHECK_CUDA(
                     cudaGraphLaunch(graph_exec_, graph_stream_),
                     "cudaGraphLaunch failed");
@@ -479,9 +466,7 @@ public:
         // Eager (non-graph) fallback path. Used when use_split_kernels
         // is false (legacy fused step_kernel) or when CRAFTAX_STEP_USE_GRAPH=0.
         if (use_split_kernels) {
-            launch_split_kernels(user_stream,
-                                 actions.data_ptr<int32_t>(),
-                                 reset_seed);
+            launch_split_kernels(user_stream, actions.data_ptr<int32_t>());
         } else {
             int block = 64;
             int grid = (num_envs + block - 1) / block;

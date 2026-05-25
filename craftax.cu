@@ -972,7 +972,7 @@ extern "C" __global__ void reset_kernel(
 // pre-change). Shared mem usage 2288 bytes/block; H100 228 KB/SM gives
 // 32 blocks/SM headroom independent of shmem.
 extern "C" __global__ __launch_bounds__(32, 32)
-void step_only_kernel(
+void step_only_kernel_warp(
     EnvState* states, const int32_t* actions,
     float* rewards, int8_t* dones,
     int num_envs
@@ -1054,6 +1054,67 @@ void step_only_kernel(
     for (int i = lane; i < N16; i += 32) {
         g_state_w[i] = s_state_u4[i];
     }
+}
+
+// Per-thread step kernel: 1 thread per env, no shmem staging. Used at
+// high NE where the per-thread layout's 32x parallelism advantage beats
+// the warp-staged kernel's per-env smem speedup. (At NE=32k iter-1
+// warp-staged hit 141M SPS vs prior per-thread leader 178M SPS.)
+extern "C" __global__ __launch_bounds__(64, 16)
+void step_only_kernel(
+    EnvState* states, const int32_t* actions,
+    float* rewards, int8_t* dones,
+    int num_envs
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= num_envs) return;
+
+    EnvState& s = states[idx];
+    int action = actions[idx];
+
+    int old_health = s.health;
+    bool old_ach[NUM_ACHIEVEMENTS];
+    for (int i = 0; i < NUM_ACHIEVEMENTS; i++) old_ach[i] = s.achievements[i];
+
+    if (s.is_sleeping) action = ACT_NOOP;
+
+    // Hoist s.rng into a register-resident local so per-call read-modify-
+    // write traffic to global memory disappears. xorshift64* updates are
+    // 3 XOR-shifts + 1 mul on a single uint64_t — keeping it in a register
+    // saves one global LD+ST pair on every rand_f / rand_int (currently
+    // 5-15 calls per step depending on action and mob configuration).
+    uint64_t local_rng = s.rng;
+
+    do_crafting(s, action);
+    if (action == ACT_DO) do_action(s, &local_rng);
+    if (action >= ACT_PLACE_STONE && action <= ACT_PLACE_PLANT) place_block(s, action);
+    move_player(s, action);
+    update_mobs(s, &local_rng);
+    spawn_mobs(s, &local_rng);
+    update_plants(s);
+    update_intrinsics(s, actions[idx]);
+
+    // Persist rng state back to global EnvState for subsequent steps.
+    s.rng = local_rng;
+
+    for (int i = 0; i < NUM_INVENTORY; i++)
+        s.inv[i] = clamp_i(s.inv[i], 0, 9);
+
+    s.timestep++;
+    float t_frac = fmodf((float)s.timestep / (float)DAY_LENGTH, 1.0f) + 0.3f;
+    float cos_val = __cosf(3.14159265f * t_frac);
+    s.light_level = 1.0f - fabsf(cos_val * cos_val * cos_val);
+
+    float ach_reward = 0;
+    for (int i = 0; i < NUM_ACHIEVEMENTS; i++)
+        ach_reward += (float)(s.achievements[i] && !old_ach[i]);
+    float health_reward = (float)(s.health - old_health) * 0.1f;
+    rewards[idx] = ach_reward + health_reward;
+
+    bool done = (s.timestep >= MAX_TIMESTEPS) || (s.health <= 0);
+    if (in_bounds(s.player_r, s.player_c) && map_get(s, s.player_r, s.player_c) == BLK_LAVA)
+        done = true;
+    dones[idx] = done ? 1 : 0;
 }
 
 // Wang-hash: deterministic 32-bit -> 32-bit hash. Underlies wang_uniform

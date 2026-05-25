@@ -10,6 +10,7 @@
 extern "C" __global__ void reset_kernel(EnvState* states, float* obs, int num_envs, uint64_t seed);
 extern "C" __global__ void step_kernel(EnvState* states, const int32_t* actions, float* obs, float* rewards, int8_t* dones, int num_envs, uint64_t reset_seed);
 extern "C" __global__ void step_only_kernel(EnvState* states, const int32_t* actions, float* rewards, int8_t* dones, int num_envs);
+extern "C" __global__ void step_only_kernel_warp(EnvState* states, const int32_t* actions, float* rewards, int8_t* dones, int num_envs);
 extern "C" __global__ void autoreset_obs_kernel(EnvState* states, const int8_t* dones, float* obs, int num_envs, uint64_t reset_seed);
 extern "C" __global__ void worldgen_done_kernel(EnvState* states, const int32_t* done_indices, const int32_t* num_done, int num_envs, uint64_t reset_seed);
 extern "C" __global__ void obs_only_kernel(const EnvState* states, float* obs, int num_envs);
@@ -232,23 +233,43 @@ public:
     void launch_split_kernels(cudaStream_t stream,
                               const int32_t* actions_ptr,
                               uint64_t reset_seed) {
-        // step_only_kernel: warp-per-env (block=32, 1 env/warp). The
-        // 32 lanes cooperatively stage the env's EnvState into shared
-        // memory at kernel entry, lane 0 runs the serial step
-        // computation against the smem copy, then 32 lanes write the
-        // mutated state back. Grid = num_envs.
-        int block = 32;
-        int grid = num_envs;
+        // Two step kernels with different layouts:
+        //  - step_only_kernel_warp: block=32 warp-per-env, smem-stages
+        //    one EnvState per warp; lane 0 runs the serial step against
+        //    the smem copy. Wins at low NE where the per-thread layout
+        //    couldn't fill the GPU (NE=4096 occupancy was 2.97pct).
+        //  - step_only_kernel: block=64 thread-per-env, plain gmem
+        //    accesses with rng hoist. Wins at high NE where the 32x
+        //    extra parallelism beats the per-env smem speedup.
+        // Threshold (8192 envs) chosen so each kernel runs in its sweet
+        // spot. At 8192 the warp variant covers half the GPU's
+        // thread-block headroom; above that the thread variant has
+        // enough envs to saturate.
+        constexpr int WARP_THRESHOLD = 8192;
         // obs-only: block-per-env, 1 warp/block, with cell-info shmem.
         int obs_grid = num_envs;
 
-        step_only_kernel<<<grid, block, 0, stream>>>(
-            (EnvState*)states.data_ptr(),
-            actions_ptr,
-            rewards.data_ptr<float>(),
-            dones.data_ptr<int8_t>(),
-            num_envs
-        );
+        if (num_envs <= WARP_THRESHOLD) {
+            int block = 32;
+            int grid = num_envs;
+            step_only_kernel_warp<<<grid, block, 0, stream>>>(
+                (EnvState*)states.data_ptr(),
+                actions_ptr,
+                rewards.data_ptr<float>(),
+                dones.data_ptr<int8_t>(),
+                num_envs
+            );
+        } else {
+            int block = 64;
+            int grid = (num_envs + block - 1) / block;
+            step_only_kernel<<<grid, block, 0, stream>>>(
+                (EnvState*)states.data_ptr(),
+                actions_ptr,
+                rewards.data_ptr<float>(),
+                dones.data_ptr<int8_t>(),
+                num_envs
+            );
+        }
         thrust::counting_iterator<int32_t> ids(0);
         cub::DeviceSelect::Flagged(
             cub_temp.data_ptr(), cub_temp_bytes,
@@ -319,7 +340,8 @@ public:
             if (cudaGraphKernelNodeGetParams(nodes[i], &params) != cudaSuccess) continue;
             if (params.func == (void*)worldgen_done_kernel) {
                 worldgen_node_ = nodes[i];
-            } else if (params.func == (void*)step_only_kernel) {
+            } else if (params.func == (void*)step_only_kernel ||
+                       params.func == (void*)step_only_kernel_warp) {
                 step_node_ = nodes[i];
             }
         }
@@ -364,10 +386,18 @@ public:
         so_kernel_args_[3] = &so_arg_dones_;
         so_kernel_args_[4] = &so_arg_num_envs_;
 
-        // Match launch_split_kernels: warp-per-env (block=32, grid=num_envs).
-        int so_block = 32;
-        int so_grid = num_envs;
-        so_kparams_.func           = (void*)step_only_kernel;
+        // Match launch_split_kernels' threshold-based kernel choice.
+        constexpr int WARP_THRESHOLD = 8192;
+        int so_block, so_grid;
+        if (num_envs <= WARP_THRESHOLD) {
+            so_block = 32;
+            so_grid = num_envs;
+            so_kparams_.func = (void*)step_only_kernel_warp;
+        } else {
+            so_block = 64;
+            so_grid = (num_envs + so_block - 1) / so_block;
+            so_kparams_.func = (void*)step_only_kernel;
+        }
         so_kparams_.gridDim        = dim3(so_grid, 1, 1);
         so_kparams_.blockDim       = dim3(so_block, 1, 1);
         so_kparams_.sharedMemBytes = 0;

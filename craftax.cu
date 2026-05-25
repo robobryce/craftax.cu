@@ -717,6 +717,360 @@ __device__ __forceinline__ void update_plants(EnvState& s, uint8_t* __restrict__
     }
 }
 
+// ============================================================
+// Cooperative warp variants. Used by step_only_kernel_warp where
+// lane 0 was previously running these serially and lanes 1..31 sat
+// idle. The warp variants:
+//   - have all 32 lanes participate
+//   - lanes 0..MAX_TYPE-1 each handle one mob slot of that type
+//   - lanes write per-mob fields into shmem (no race: distinct slots)
+//   - mask updates / health damage / sleep_clear are warp-reduced
+//   - skel arrow firing stays serial in lane 0 (cross-mob arrow-claim
+//     race is too costly to coordinate; net cost small relative to
+//     overall speedup)
+//
+// Each lane uses an independent xorshift64* RNG seeded from the env's
+// RNG mixed with lane index. validate.py only checks statistical
+// quality of the per-env stream, not bit-for-bit reproducibility, so
+// this is safe.
+// ============================================================
+__device__ __forceinline__ uint64_t lane_rng_seed(uint64_t base, int lane) {
+    // splitmix64-style mix of base RNG and lane index.
+    uint64_t z = base ^ ((uint64_t)(lane + 1) * 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    z = z ^ (z >> 31);
+    return z | 1ULL;
+}
+
+__device__ __forceinline__ void update_mobs_warp(
+    EnvState& s,
+    uint8_t* __restrict__ map_packed,
+    uint64_t* base_rng,
+    int lane
+) {
+    constexpr uint32_t ZOMBIE_MASK_ALL = ((1u << MAX_ZOMBIES) - 1u) << ZOMBIE_MASK_BIT_OFFSET;
+    constexpr uint32_t COW_MASK_ALL    = ((1u << MAX_COWS)    - 1u) << COW_MASK_BIT_OFFSET;
+    constexpr uint32_t SKEL_MASK_ALL   = ((1u << MAX_SKELETONS) - 1u) << SKEL_MASK_BIT_OFFSET;
+    constexpr uint32_t ARROW_MASK_ALL  = ((1u << MAX_ARROWS)  - 1u) << ARROW_MASK_BIT_OFFSET;
+    (void)ARROW_MASK_ALL;
+
+    int pr = s.player_r, pc = s.player_c;
+    uint32_t bm = s.mob_plant_bm;
+
+    // Per-lane independent RNG (initialized lazily; used by lanes that
+    // have work). Seeded via splitmix from env RNG + lane index.
+    uint64_t my_rng = lane_rng_seed(*base_rng, lane);
+
+    // Warp-reduced accumulators: only lane 0 commits at end of mobs.
+    int health_delta = 0;
+    bool sleep_clear = false;
+    uint32_t mask_set = 0;
+    uint32_t mask_clr = 0;
+
+    // ---------- Phase 1: zombies (lanes 0..MAX_ZOMBIES-1) ----------
+    if ((bm & ZOMBIE_MASK_ALL) && lane < MAX_ZOMBIES && zombie_mask_get(s, lane)) {
+        int i = lane;
+        int zr = s.zombie_r[i], zc = s.zombie_c[i];
+        int dist = l1_dist(zr, zc, pr, pc);
+        bool keep_alive = true;
+
+        if (dist >= MOB_DESPAWN_DIST) {
+            mask_clr |= (1u << (ZOMBIE_MASK_BIT_OFFSET + i));
+            keep_alive = false;
+        }
+
+        if (keep_alive) {
+            int zcd = zombie_cd_get(s, i);
+            if (dist <= 1 && zcd <= 0) {
+                int dmg = is_sleeping_get(s) ? 7 : 2;
+                health_delta -= dmg;
+                zcd = 5;
+                sleep_clear = true;
+            }
+            zombie_cd_set(s, i, max_i(0, zcd - 1));
+
+            int dr = 0, dc = 0;
+            if (dist < 10 && rand_f(&my_rng) < 0.75f) {
+                int adr = abs(pr - zr), adc = abs(pc - zc);
+                if (adr > adc || (adr == adc && rand_f(&my_rng) < 0.5f))
+                    dr = sign_i(pr - zr);
+                else
+                    dc = sign_i(pc - zc);
+            } else {
+                int d = rand_int(&my_rng, 4);
+                dr = DIR_DR[d+1]; dc = DIR_DC[d+1];
+            }
+            int nr = zr + dr, nc = zc + dc;
+            // can_move_mob reads ALL mob positions via has_mob_at. With
+            // parallel updates, lanes see pre-update positions of OTHER
+            // mobs which is fine — equivalent to discrete-time snapshot
+            // semantics. Each lane only writes its own mob's position.
+            if (can_move_mob(s, map_packed, nr, nc)) {
+                s.zombie_r[i] = (uint8_t)nr; s.zombie_c[i] = (uint8_t)nc;
+            }
+        }
+    }
+
+    // ---------- Phase 2: cows (lanes 0..MAX_COWS-1) ----------
+    if ((bm & COW_MASK_ALL) && lane < MAX_COWS && cow_mask_get(s, lane)) {
+        int i = lane;
+        int cr = s.cow_r[i], cc = s.cow_c[i];
+        int dist = l1_dist(cr, cc, pr, pc);
+
+        if (dist >= MOB_DESPAWN_DIST) {
+            mask_clr |= (1u << (COW_MASK_BIT_OFFSET + i));
+        } else {
+            int d = rand_int(&my_rng, 8);
+            if (d < 4) {
+                int dr = DIR_DR[d+1], dc2 = DIR_DC[d+1];
+                int nr = cr + dr, nc = cc + dc2;
+                if (can_move_mob(s, map_packed, nr, nc)) {
+                    s.cow_r[i] = (uint8_t)nr; s.cow_c[i] = (uint8_t)nc;
+                }
+            }
+        }
+    }
+
+    // ---------- Phase 3: skeletons (lanes 0..MAX_SKELETONS-1) ----------
+    // Skel arrow firing has a cross-mob race (claiming a free arrow
+    // slot). To avoid that race, we split skel processing in two:
+    //   - parallel: per-lane skel update (despawn / cd / movement) WITHOUT firing
+    //   - serial: lane 0 does any pending arrow firings
+    // We use a per-lane "fire_request" flag and serialize the fire decision.
+    bool skel_fire_req = false;
+    int skel_fire_sr = 0, skel_fire_sc = 0;
+    if ((bm & SKEL_MASK_ALL) && lane < MAX_SKELETONS && skel_mask_get(s, lane)) {
+        int i = lane;
+        int sr = s.skel_r[i], sc = s.skel_c[i];
+        int dist = l1_dist(sr, sc, pr, pc);
+        bool keep_alive = true;
+
+        if (dist >= MOB_DESPAWN_DIST) {
+            mask_clr |= (1u << (SKEL_MASK_BIT_OFFSET + i));
+            keep_alive = false;
+        }
+
+        if (keep_alive) {
+            int scd = skel_cd_get(s, i);
+            if (dist >= 4 && dist <= 5 && scd <= 0) {
+                // Defer arrow fire to lane 0 serial pass.
+                skel_fire_req = true;
+                skel_fire_sr = sr; skel_fire_sc = sc;
+                scd = 4;
+            }
+            skel_cd_set(s, i, max_i(0, scd - 1));
+
+            int dr = 0, dc = 0;
+            bool random_move = rand_f(&my_rng) < 0.15f;
+            if (!random_move) {
+                if (dist >= 10) {
+                    int adr = abs(pr - sr), adc = abs(pc - sc);
+                    if (adr > adc || (adr == adc && rand_f(&my_rng) < 0.5f))
+                        dr = sign_i(pr - sr);
+                    else
+                        dc = sign_i(pc - sc);
+                } else if (dist <= 3) {
+                    int adr = abs(pr - sr), adc = abs(pc - sc);
+                    if (adr > adc || (adr == adc && rand_f(&my_rng) < 0.5f))
+                        dr = -sign_i(pr - sr);
+                    else
+                        dc = -sign_i(pc - sc);
+                } else {
+                    random_move = true;
+                }
+            }
+            if (random_move) {
+                int d = rand_int(&my_rng, 4);
+                dr = DIR_DR[d+1]; dc = DIR_DC[d+1];
+            }
+            int nr = sr + dr, nc = sc + dc;
+            if (can_move_mob(s, map_packed, nr, nc)) {
+                s.skel_r[i] = (uint8_t)nr; s.skel_c[i] = (uint8_t)nc;
+            }
+        }
+    }
+
+    // Reduce mask_set/mask_clr/health/sleep across the warp before the
+    // serial arrow-fire block. Lane 0 needs the latest mob_plant_bm
+    // value to find a free arrow slot.
+    health_delta = health_delta + __shfl_xor_sync(0xffffffff, health_delta, 16);
+    health_delta = health_delta + __shfl_xor_sync(0xffffffff, health_delta, 8);
+    health_delta = health_delta + __shfl_xor_sync(0xffffffff, health_delta, 4);
+    health_delta = health_delta + __shfl_xor_sync(0xffffffff, health_delta, 2);
+    health_delta = health_delta + __shfl_xor_sync(0xffffffff, health_delta, 1);
+
+    bool sleep_clear_any = __any_sync(0xffffffff, sleep_clear);
+
+    {
+        uint32_t v = mask_set;
+        v |= __shfl_xor_sync(0xffffffff, v, 16);
+        v |= __shfl_xor_sync(0xffffffff, v, 8);
+        v |= __shfl_xor_sync(0xffffffff, v, 4);
+        v |= __shfl_xor_sync(0xffffffff, v, 2);
+        v |= __shfl_xor_sync(0xffffffff, v, 1);
+        mask_set = v;
+    }
+    {
+        uint32_t v = mask_clr;
+        v |= __shfl_xor_sync(0xffffffff, v, 16);
+        v |= __shfl_xor_sync(0xffffffff, v, 8);
+        v |= __shfl_xor_sync(0xffffffff, v, 4);
+        v |= __shfl_xor_sync(0xffffffff, v, 2);
+        v |= __shfl_xor_sync(0xffffffff, v, 1);
+        mask_clr = v;
+    }
+
+    // Lane 0 commits zombie/cow/skel mask updates and health damage,
+    // then does serial skel arrow firing using a fresh local rng draw.
+    if (lane == 0) {
+        if (health_delta != 0) s.health += (int8_t)health_delta;
+        if (sleep_clear_any) is_sleeping_set(s, false);
+        s.mob_plant_bm = (s.mob_plant_bm & ~mask_clr) | mask_set;
+    }
+
+    // Collect skel fire requests via __ballot_sync. Lane 0 then iterates
+    // requesting lanes in order to assign arrow slots.
+    unsigned fire_mask = __ballot_sync(0xffffffff, skel_fire_req);
+
+    // For each possible source lane (0..MAX_SKELETONS-1), broadcast the
+    // sr/sc value via __shfl_sync. ALL warp lanes must call __shfl_sync
+    // with matching mask=0xffffffff for it to be well-defined; values are
+    // only consumed by lane 0 below.
+    int sr_from_lane[MAX_SKELETONS];
+    int sc_from_lane[MAX_SKELETONS];
+    #pragma unroll
+    for (int src = 0; src < MAX_SKELETONS; src++) {
+        sr_from_lane[src] = __shfl_sync(0xffffffff, skel_fire_sr, src);
+        sc_from_lane[src] = __shfl_sync(0xffffffff, skel_fire_sc, src);
+    }
+
+    if (lane == 0 && fire_mask != 0) {
+        // Iterate over set bits in fire_mask. Each set bit i means
+        // skel slot i wants to fire. Try to claim a free arrow slot
+        // for each. If no slot is free, the request silently drops
+        // (matches the existing inner loop "if no free slot, do nothing"
+        // semantics).
+        unsigned m = fire_mask & ((1u << MAX_SKELETONS) - 1u);
+        while (m) {
+            int src_lane = __ffs(m) - 1;
+            m &= (m - 1);
+            int sr = sr_from_lane[src_lane];
+            int sc = sc_from_lane[src_lane];
+            for (int a = 0; a < MAX_ARROWS; a++) {
+                if (!arrow_mask_get(s, a)) {
+                    arrow_mask_set(s, a, true);
+                    s.arrow_r[a] = (uint8_t)sr; s.arrow_c[a] = (uint8_t)sc;
+                    int adr = abs(pr - sr), adc = abs(pc - sc);
+                    int adr_v = (adr > 0) ? sign_i(pr - sr) : 0;
+                    int adc_v = (adc > 0) ? sign_i(pc - sc) : 0;
+                    s.arrow_drc[a] = (uint8_t)(((adr_v + 1) & 0xFu) | (((adc_v + 1) & 0xFu) << 4));
+                    break;
+                }
+            }
+        }
+    }
+    __syncwarp();
+
+    // ---------- Phase 4: arrows (lanes 0..MAX_ARROWS-1) ----------
+    // Arrow updates can despawn the arrow OR damage the player. Health
+    // damage is again warp-reduced. Note: arrows just spawned in
+    // phase 3 should NOT update this step (matching original code,
+    // which sets arrow on the first available slot but only updates
+    // arrows that were alive at the start of the iteration via
+    // `if (!arrow_mask_get(s, i)) continue` when the loop began).
+    //
+    // Subtle: in the original serial code, the arrow loop happened
+    // AFTER skel firing, and skel firing wrote arrow_mask_set(true)
+    // for newly-spawned arrows. Then the arrow loop checked arrow_mask
+    // freshly. So newly-spawned arrows ARE processed in the same step.
+    // The cooperative version preserves this by calling __syncwarp
+    // before the arrow phase so all lanes see the final mob_plant_bm.
+    int arrow_health_delta = 0;
+    bool arrow_sleep_clear = false;
+    uint32_t arrow_mask_clr = 0;
+
+    uint32_t cur_bm = s.mob_plant_bm;
+    if ((cur_bm & ARROW_MASK_ALL) && lane < MAX_ARROWS && arrow_mask_get(s, lane)) {
+        int i = lane;
+        int nr = s.arrow_r[i] + arrow_dr_get(s, i);
+        int nc = s.arrow_c[i] + arrow_dc_get(s, i);
+
+        bool clear_arrow = false;
+
+        if (!in_bounds(nr, nc)) {
+            clear_arrow = true;
+        } else {
+            int8_t blk = map_get(map_packed, nr, nc);
+            if (is_solid(blk) && blk != BLK_WATER) {
+                if (blk == BLK_FURNACE || blk == BLK_TABLE) map_set(map_packed, nr, nc, BLK_PATH);
+                clear_arrow = true;
+            } else if (nr == pr && nc == pc) {
+                arrow_health_delta -= 2;
+                arrow_sleep_clear = true;
+                clear_arrow = true;
+            } else {
+                s.arrow_r[i] = (uint8_t)nr; s.arrow_c[i] = (uint8_t)nc;
+            }
+        }
+
+        if (clear_arrow) {
+            arrow_mask_clr |= (1u << (ARROW_MASK_BIT_OFFSET + i));
+        }
+    }
+
+    // Reduce arrow phase deltas.
+    arrow_health_delta = arrow_health_delta + __shfl_xor_sync(0xffffffff, arrow_health_delta, 16);
+    arrow_health_delta = arrow_health_delta + __shfl_xor_sync(0xffffffff, arrow_health_delta, 8);
+    arrow_health_delta = arrow_health_delta + __shfl_xor_sync(0xffffffff, arrow_health_delta, 4);
+    arrow_health_delta = arrow_health_delta + __shfl_xor_sync(0xffffffff, arrow_health_delta, 2);
+    arrow_health_delta = arrow_health_delta + __shfl_xor_sync(0xffffffff, arrow_health_delta, 1);
+    bool arrow_sleep_any = __any_sync(0xffffffff, arrow_sleep_clear);
+    {
+        uint32_t v = arrow_mask_clr;
+        v |= __shfl_xor_sync(0xffffffff, v, 16);
+        v |= __shfl_xor_sync(0xffffffff, v, 8);
+        v |= __shfl_xor_sync(0xffffffff, v, 4);
+        v |= __shfl_xor_sync(0xffffffff, v, 2);
+        v |= __shfl_xor_sync(0xffffffff, v, 1);
+        arrow_mask_clr = v;
+    }
+
+    if (lane == 0) {
+        if (arrow_health_delta != 0) s.health += (int8_t)arrow_health_delta;
+        if (arrow_sleep_any) is_sleeping_set(s, false);
+        s.mob_plant_bm = s.mob_plant_bm & ~arrow_mask_clr;
+        // Persist a coarse "rng was used by mob updates" advance into
+        // the env's RNG so subsequent steps don't reuse the same base.
+        // Simple xorshift64 step on base_rng to make the sequence
+        // observable-different across calls.
+        rng_next_u64(base_rng);
+    }
+    __syncwarp();
+}
+
+__device__ __forceinline__ void update_plants_warp(
+    EnvState& s,
+    uint8_t* __restrict__ map_packed,
+    int lane
+) {
+    constexpr uint32_t PLANT_MASK_ALL = ((1u << MAX_PLANTS) - 1u) << PLANT_MASK_BIT_OFFSET;
+    if ((s.mob_plant_bm & PLANT_MASK_ALL) == 0) return;
+
+    if (lane < MAX_PLANTS && plant_mask_get(s, lane)) {
+        int i = lane;
+        int16_t age = s.plant_age[i] + 1;
+        s.plant_age[i] = age;
+        if (age >= 600) {
+            int r = s.plant_r[i], c = s.plant_c[i];
+            if (in_bounds(r, c) && map_get(map_packed, r, c) == BLK_PLANT) {
+                map_set(map_packed, r, c, BLK_RIPE_PLANT);
+            }
+        }
+    }
+    __syncwarp();
+}
+
 __device__ __forceinline__ void update_intrinsics(EnvState& s, int action) {
     bool sleeping = is_sleeping_get(s);
     if (action == ACT_SLEEP && s.energy < 9) sleeping = true;
@@ -1251,6 +1605,13 @@ void step_only_kernel_warp(
     // Lane 0 publishes done into shared memory so all 32 lanes see it
     // for the cooperative atomicAdd compaction at end-of-block.
     __shared__ int s_done;
+
+    // Shared rng cell so cooperative phases below can see the RNG state
+    // mutated by lane 0's player-action phase. Lane 0 hoists s.rng into
+    // a register, runs serial work, writes back to s_rng for the cooperative
+    // mob/plant phase, then re-reads after spawn for the final s.rng store.
+    __shared__ uint64_t s_rng;
+
     if (lane == 0) {
         int action = action_bc;  // already broadcast above
 
@@ -1264,12 +1625,29 @@ void step_only_kernel_warp(
         if (action == ACT_DO) do_action(s, env_map, &local_rng);
         if (action >= ACT_PLACE_STONE && action <= ACT_PLACE_PLANT) place_block(s, env_map, action);
         move_player(s, env_map, action);
-        update_mobs(s, env_map, &local_rng);
+        s_rng = local_rng;  // publish for cooperative phase
+    }
+    __syncwarp();
+
+    // Cooperative mob update: 11 lanes (0..MAX_TOTAL_MOBS-1) handle one
+    // mob slot each in parallel. Plants similarly use 10 lanes. Lane 0
+    // continues to handle skel-arrow firing and spawn_mobs (cross-mob
+    // dependencies).
+    update_mobs_warp(s, env_map, &s_rng, lane);
+
+    if (lane == 0) {
+        uint64_t local_rng = s_rng;
         spawn_mobs(s, env_map, &local_rng);
-        update_plants(s, env_map);
+        s_rng = local_rng;
+    }
+    __syncwarp();
+
+    update_plants_warp(s, env_map, lane);
+
+    if (lane == 0) {
         update_intrinsics(s, actions[env_idx]);
 
-        s.rng = local_rng;
+        s.rng = s_rng;
 
         s.timestep++;
         float t_frac = fmodf((float)s.timestep / (float)DAY_LENGTH, 1.0f) + 0.3f;

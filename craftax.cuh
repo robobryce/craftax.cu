@@ -147,7 +147,12 @@ struct __align__(16) EnvState {
 
     // Misc
     float light_level;
-    bool achievements[NUM_ACHIEVEMENTS];
+    // Packed achievements bitmask: bit i = ACH_* defined in 0..21. Replaces
+    // bool[22] which used 22 bytes; uint32_t is 4 bytes (saves 18 bytes per env)
+    // and matches the in-kernel uint32 already used for the warp-reduce-or
+    // diff at end-of-step. The reward path becomes __popc(new & ~old) which
+    // was already computed by the warp-cooperative path.
+    uint32_t achievements_bm;
     int32_t timestep;
 
     // RNG: tiny xorshift64* state (8 bytes vs Philox's 64 bytes — 56 bytes
@@ -160,6 +165,16 @@ struct __align__(16) EnvState {
     // log).
     uint64_t rng;
 };
+
+// ============================================================
+// Packed achievements accessors
+// ============================================================
+__device__ __forceinline__ bool ach_get(const EnvState& s, int i) {
+    return (s.achievements_bm >> i) & 1u;
+}
+__device__ __forceinline__ void ach_set_true(EnvState& s, int i) {
+    s.achievements_bm |= (1u << i);
+}
 
 // ============================================================
 // Packed map accessors

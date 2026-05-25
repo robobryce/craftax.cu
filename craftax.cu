@@ -264,7 +264,7 @@ __device__ void generate_world(EnvState& s, uint64_t seed, int env_id) {
     for (int i = 0; i < MAX_ARROWS; i++) { s.arrow_mask[i] = false; }
     for (int i = 0; i < MAX_PLANTS; i++) { s.plant_mask[i] = false; s.plant_age[i] = 0; }
 
-    for (int i = 0; i < NUM_ACHIEVEMENTS; i++) s.achievements[i] = false;
+    s.achievements_bm = 0;
 
     s.timestep = 0;
     s.light_level = 1.0f;
@@ -278,26 +278,26 @@ __device__ void generate_world(EnvState& s, uint64_t seed, int env_id) {
 __device__ __forceinline__ void do_crafting_with_near(
     EnvState& s, int action, bool near_table, bool near_furnace) {
     if (action == ACT_MAKE_WOOD_PICK && near_table && s.inv[0] >= 1) {
-        s.inv[0]--; s.inv[6]++; s.achievements[ACH_MAKE_WOOD_PICK] = true;
+        s.inv[0]--; s.inv[6]++; ach_set_true(s, ACH_MAKE_WOOD_PICK);
     }
     if (action == ACT_MAKE_STONE_PICK && near_table && s.inv[0] >= 1 && s.inv[1] >= 1) {
-        s.inv[0]--; s.inv[1]--; s.inv[7]++; s.achievements[ACH_MAKE_STONE_PICK] = true;
+        s.inv[0]--; s.inv[1]--; s.inv[7]++; ach_set_true(s, ACH_MAKE_STONE_PICK);
     }
     if (action == ACT_MAKE_IRON_PICK && near_table && near_furnace &&
         s.inv[0] >= 1 && s.inv[1] >= 1 && s.inv[3] >= 1 && s.inv[2] >= 1) {
         s.inv[0]--; s.inv[1]--; s.inv[3]--; s.inv[2]--;
-        s.inv[8]++; s.achievements[ACH_MAKE_IRON_PICK] = true;
+        s.inv[8]++; ach_set_true(s, ACH_MAKE_IRON_PICK);
     }
     if (action == ACT_MAKE_WOOD_SWORD && near_table && s.inv[0] >= 1) {
-        s.inv[0]--; s.inv[9]++; s.achievements[ACH_MAKE_WOOD_SWORD] = true;
+        s.inv[0]--; s.inv[9]++; ach_set_true(s, ACH_MAKE_WOOD_SWORD);
     }
     if (action == ACT_MAKE_STONE_SWORD && near_table && s.inv[0] >= 1 && s.inv[1] >= 1) {
-        s.inv[0]--; s.inv[1]--; s.inv[10]++; s.achievements[ACH_MAKE_STONE_SWORD] = true;
+        s.inv[0]--; s.inv[1]--; s.inv[10]++; ach_set_true(s, ACH_MAKE_STONE_SWORD);
     }
     if (action == ACT_MAKE_IRON_SWORD && near_table && near_furnace &&
         s.inv[0] >= 1 && s.inv[1] >= 1 && s.inv[3] >= 1 && s.inv[2] >= 1) {
         s.inv[0]--; s.inv[1]--; s.inv[3]--; s.inv[2]--;
-        s.inv[11]++; s.achievements[ACH_MAKE_IRON_SWORD] = true;
+        s.inv[11]++; ach_set_true(s, ACH_MAKE_IRON_SWORD);
     }
 }
 
@@ -306,26 +306,26 @@ __device__ __forceinline__ void do_crafting(EnvState& s, int action) {
     bool near_furnace = is_near_block(s, BLK_FURNACE);
 
     if (action == ACT_MAKE_WOOD_PICK && near_table && s.inv[0] >= 1) {
-        s.inv[0]--; s.inv[6]++; s.achievements[ACH_MAKE_WOOD_PICK] = true;
+        s.inv[0]--; s.inv[6]++; ach_set_true(s, ACH_MAKE_WOOD_PICK);
     }
     if (action == ACT_MAKE_STONE_PICK && near_table && s.inv[0] >= 1 && s.inv[1] >= 1) {
-        s.inv[0]--; s.inv[1]--; s.inv[7]++; s.achievements[ACH_MAKE_STONE_PICK] = true;
+        s.inv[0]--; s.inv[1]--; s.inv[7]++; ach_set_true(s, ACH_MAKE_STONE_PICK);
     }
     if (action == ACT_MAKE_IRON_PICK && near_table && near_furnace &&
         s.inv[0] >= 1 && s.inv[1] >= 1 && s.inv[3] >= 1 && s.inv[2] >= 1) {
         s.inv[0]--; s.inv[1]--; s.inv[3]--; s.inv[2]--;
-        s.inv[8]++; s.achievements[ACH_MAKE_IRON_PICK] = true;
+        s.inv[8]++; ach_set_true(s, ACH_MAKE_IRON_PICK);
     }
     if (action == ACT_MAKE_WOOD_SWORD && near_table && s.inv[0] >= 1) {
-        s.inv[0]--; s.inv[9]++; s.achievements[ACH_MAKE_WOOD_SWORD] = true;
+        s.inv[0]--; s.inv[9]++; ach_set_true(s, ACH_MAKE_WOOD_SWORD);
     }
     if (action == ACT_MAKE_STONE_SWORD && near_table && s.inv[0] >= 1 && s.inv[1] >= 1) {
-        s.inv[0]--; s.inv[1]--; s.inv[10]++; s.achievements[ACH_MAKE_STONE_SWORD] = true;
+        s.inv[0]--; s.inv[1]--; s.inv[10]++; ach_set_true(s, ACH_MAKE_STONE_SWORD);
     }
     if (action == ACT_MAKE_IRON_SWORD && near_table && near_furnace &&
         s.inv[0] >= 1 && s.inv[1] >= 1 && s.inv[3] >= 1 && s.inv[2] >= 1) {
         s.inv[0]--; s.inv[1]--; s.inv[3]--; s.inv[2]--;
-        s.inv[11]++; s.achievements[ACH_MAKE_IRON_SWORD] = true;
+        s.inv[11]++; ach_set_true(s, ACH_MAKE_IRON_SWORD);
     }
 }
 
@@ -342,7 +342,7 @@ __device__ __forceinline__ void do_action(EnvState& s, uint64_t* rng_p) {
             s.zombie_hp[i] -= dmg;
             if (s.zombie_hp[i] <= 0) {
                 s.zombie_mask[i] = false;
-                s.achievements[ACH_DEFEAT_ZOMBIE] = true;
+                ach_set_true(s, ACH_DEFEAT_ZOMBIE);
             }
             attacked = true;
         }
@@ -352,7 +352,7 @@ __device__ __forceinline__ void do_action(EnvState& s, uint64_t* rng_p) {
             s.cow_hp[i] -= dmg;
             if (s.cow_hp[i] <= 0) {
                 s.cow_mask[i] = false;
-                s.achievements[ACH_EAT_COW] = true;
+                ach_set_true(s, ACH_EAT_COW);
                 s.food = min_i(9, s.food + 6);
                 s.hunger = 0;
             }
@@ -364,7 +364,7 @@ __device__ __forceinline__ void do_action(EnvState& s, uint64_t* rng_p) {
             s.skel_hp[i] -= dmg;
             if (s.skel_hp[i] <= 0) {
                 s.skel_mask[i] = false;
-                s.achievements[ACH_DEFEAT_SKELETON] = true;
+                ach_set_true(s, ACH_DEFEAT_SKELETON);
             }
             attacked = true;
         }
@@ -377,52 +377,52 @@ __device__ __forceinline__ void do_action(EnvState& s, uint64_t* rng_p) {
         case BLK_TREE:
             map_set(s, tr, tc, BLK_GRASS);
             s.inv[0] = min_i(9, s.inv[0] + 1);
-            s.achievements[ACH_COLLECT_WOOD] = true;
+            ach_set_true(s, ACH_COLLECT_WOOD);
             break;
         case BLK_STONE:
             if (s.inv[6] > 0 || s.inv[7] > 0 || s.inv[8] > 0) {
                 map_set(s, tr, tc, BLK_PATH);
                 s.inv[1] = min_i(9, s.inv[1] + 1);
-                s.achievements[ACH_COLLECT_STONE] = true;
+                ach_set_true(s, ACH_COLLECT_STONE);
             }
             break;
         case BLK_COAL:
             if (s.inv[6] > 0 || s.inv[7] > 0 || s.inv[8] > 0) {
                 map_set(s, tr, tc, BLK_PATH);
                 s.inv[2] = min_i(9, s.inv[2] + 1);
-                s.achievements[ACH_COLLECT_COAL] = true;
+                ach_set_true(s, ACH_COLLECT_COAL);
             }
             break;
         case BLK_IRON:
             if (s.inv[7] > 0 || s.inv[8] > 0) {
                 map_set(s, tr, tc, BLK_PATH);
                 s.inv[3] = min_i(9, s.inv[3] + 1);
-                s.achievements[ACH_COLLECT_IRON] = true;
+                ach_set_true(s, ACH_COLLECT_IRON);
             }
             break;
         case BLK_DIAMOND:
             if (s.inv[8] > 0) {
                 map_set(s, tr, tc, BLK_PATH);
                 s.inv[4] = min_i(9, s.inv[4] + 1);
-                s.achievements[ACH_COLLECT_DIAMOND] = true;
+                ach_set_true(s, ACH_COLLECT_DIAMOND);
             }
             break;
         case BLK_GRASS:
             if (rand_f(rng_p) < 0.1f) {
                 s.inv[5] = min_i(9, s.inv[5] + 1);
-                s.achievements[ACH_COLLECT_SAPLING] = true;
+                ach_set_true(s, ACH_COLLECT_SAPLING);
             }
             break;
         case BLK_WATER:
             s.drink = min_i(9, s.drink + 1);
             s.thirst = 0;
-            s.achievements[ACH_COLLECT_DRINK] = true;
+            ach_set_true(s, ACH_COLLECT_DRINK);
             break;
         case BLK_RIPE_PLANT:
             map_set(s, tr, tc, BLK_PLANT);
             s.food = min_i(9, s.food + 4);
             s.hunger = 0;
-            s.achievements[ACH_EAT_PLANT] = true;
+            ach_set_true(s, ACH_EAT_PLANT);
             for (int i = 0; i < MAX_PLANTS; i++) {
                 if (s.plant_mask[i] && s.plant_r[i] == tr && s.plant_c[i] == tc) {
                     s.plant_age[i] = 0;
@@ -443,19 +443,19 @@ __device__ __forceinline__ void place_block(EnvState& s, int action) {
 
     if (action == ACT_PLACE_TABLE && s.inv[0] >= 2 && !is_solid(blk)) {
         map_set(s, tr, tc, BLK_TABLE); s.inv[0] -= 2;
-        s.achievements[ACH_PLACE_TABLE] = true;
+        ach_set_true(s, ACH_PLACE_TABLE);
     }
     else if (action == ACT_PLACE_FURNACE && s.inv[1] >= 1 && !is_solid(blk)) {
         map_set(s, tr, tc, BLK_FURNACE); s.inv[1] -= 1;
-        s.achievements[ACH_PLACE_FURNACE] = true;
+        ach_set_true(s, ACH_PLACE_FURNACE);
     }
     else if (action == ACT_PLACE_STONE && s.inv[1] >= 1 && (!is_solid(blk) || blk == BLK_WATER)) {
         map_set(s, tr, tc, BLK_STONE); s.inv[1] -= 1;
-        s.achievements[ACH_PLACE_STONE] = true;
+        ach_set_true(s, ACH_PLACE_STONE);
     }
     else if (action == ACT_PLACE_PLANT && s.inv[5] >= 1 && blk == BLK_GRASS) {
         map_set(s, tr, tc, BLK_PLANT); s.inv[5] -= 1;
-        s.achievements[ACH_PLACE_PLANT] = true;
+        ach_set_true(s, ACH_PLACE_PLANT);
         for (int i = 0; i < MAX_PLANTS; i++) {
             if (!s.plant_mask[i]) {
                 s.plant_r[i] = tr; s.plant_c[i] = tc;
@@ -695,7 +695,7 @@ __device__ __forceinline__ void update_intrinsics(EnvState& s, int action) {
     if (action == ACT_SLEEP && s.energy < 9) s.is_sleeping = true;
     if (s.energy >= 9 && s.is_sleeping) {
         s.is_sleeping = false;
-        s.achievements[ACH_WAKE_UP] = true;
+        ach_set_true(s, ACH_WAKE_UP);
     }
 
     float sleep_mul = s.is_sleeping ? 0.5f : 1.0f;
@@ -1125,13 +1125,10 @@ void step_only_kernel_warp(
 
     EnvState& s = *reinterpret_cast<EnvState*>(s_state_buf);
 
-    // Save old achievement state in parallel: lane i saves achievement[i].
-    // Eliminates the 22-iter serial save loop in lane 0. Bit i set if
-    // achievement i was already true at start-of-step. Reduce-or across
-    // the warp to give every lane a consistent old_ach_mask.
-    uint32_t my_old_ach = (lane < NUM_ACHIEVEMENTS && s.achievements[lane])
-        ? (1u << lane) : 0u;
-    uint32_t old_ach_mask = __reduce_or_sync(0xffffffffu, my_old_ach);
+    // Save old achievement state. Now that achievements is a uint32_t
+    // bitmask in the struct, we just read it directly. No parallel reduce
+    // needed — every lane reads the same uint32 from shmem.
+    uint32_t old_ach_mask = s.achievements_bm;
     int old_health = s.health;
 
     // Phase: cooperative is_near_block(BLK_TABLE) and (BLK_FURNACE).
@@ -1193,11 +1190,10 @@ void step_only_kernel_warp(
         s.inv[lane] = (v < 0) ? 0 : (v > 9 ? 9 : v);
     }
 
-    // Lanes 0..21 each read new achievement bit; warp-reduce-or to assemble
-    // new_ach_mask. Replaces the 22-iter serial diff loop in lane 0.
-    uint32_t my_new_ach = (lane < NUM_ACHIEVEMENTS && s.achievements[lane])
-        ? (1u << lane) : 0u;
-    uint32_t new_ach_mask = __reduce_or_sync(0xffffffffu, my_new_ach);
+    // Read new achievements bitmask directly from shmem-staged struct.
+    // (Previously: lanes 0..21 each read one bool then warp-reduce-or.
+    //  Now: bool[22] is a uint32 in the struct, so just read.)
+    uint32_t new_ach_mask = s.achievements_bm;
 
     if (lane == 0) {
         float ach_reward = (float)__popc(new_ach_mask & ~old_ach_mask);
@@ -1247,12 +1243,8 @@ void step_only_kernel(
         int action = actions[idx];
 
         int old_health = s.health;
-        // Pack 22 old-achievement bools into a uint32 bitmask (saves a stack
-        // bool[22] and a 22-iter reward diff loop at end-of-step).
-        uint32_t old_ach_mask = 0;
-        #pragma unroll
-        for (int i = 0; i < NUM_ACHIEVEMENTS; i++)
-            old_ach_mask |= ((uint32_t)s.achievements[i]) << i;
+        // achievements is now a uint32_t bitmask in the struct, so just read it.
+        uint32_t old_ach_mask = s.achievements_bm;
 
         if (s.is_sleeping) action = ACT_NOOP;
 
@@ -1283,11 +1275,8 @@ void step_only_kernel(
         float cos_val = __cosf(3.14159265f * t_frac);
         s.light_level = 1.0f - fabsf(cos_val * cos_val * cos_val);
 
-        // New achievement diff via popcount.
-        uint32_t new_ach_mask = 0;
-        #pragma unroll
-        for (int i = 0; i < NUM_ACHIEVEMENTS; i++)
-            new_ach_mask |= ((uint32_t)s.achievements[i]) << i;
+        // achievements_bm is a uint32 in the struct now; direct read+popcount.
+        uint32_t new_ach_mask = s.achievements_bm;
         float ach_reward = (float)__popc(new_ach_mask & ~old_ach_mask);
         float health_reward = (float)(s.health - old_health) * 0.1f;
         rewards[idx] = ach_reward + health_reward;
@@ -1590,7 +1579,7 @@ void worldgen_done_kernel(
             int i = tid - 1;
             s.plant_mask[i] = false; s.plant_age[i] = 0;
         }
-        if (tid >= 1 && tid <= NUM_ACHIEVEMENTS) s.achievements[tid - 1] = false;
+        if (tid == 1) s.achievements_bm = 0;
         __syncthreads();
 
         // (4) Cooperative pack pass: pack s_map's 4096 unpacked bytes into
@@ -1705,8 +1694,7 @@ extern "C" __global__ void step_kernel(
     int action = actions[idx];
 
     int old_health = s.health;
-    bool old_ach[NUM_ACHIEVEMENTS];
-    for (int i = 0; i < NUM_ACHIEVEMENTS; i++) old_ach[i] = s.achievements[i];
+    uint32_t old_ach_mask = s.achievements_bm;
 
     if (s.is_sleeping) action = ACT_NOOP;
 
@@ -1731,9 +1719,8 @@ extern "C" __global__ void step_kernel(
     float cos_val = __cosf(3.14159265f * t_frac);
     s.light_level = 1.0f - fabsf(cos_val * cos_val * cos_val);
 
-    float ach_reward = 0;
-    for (int i = 0; i < NUM_ACHIEVEMENTS; i++)
-        ach_reward += (float)(s.achievements[i] && !old_ach[i]);
+    uint32_t new_ach_mask = s.achievements_bm;
+    float ach_reward = (float)__popc(new_ach_mask & ~old_ach_mask);
     float health_reward = (float)(s.health - old_health) * 0.1f;
     rewards[idx] = ach_reward + health_reward;
 

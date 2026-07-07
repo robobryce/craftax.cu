@@ -1,0 +1,380 @@
+<h1 id="craftax.cu-autocuda-optimization-report-2026-05-24">craftax.cu —
+AutoCUDA Optimization Report — 2026-05-24</h1>
+<h2 id="executive-summary">Executive Summary</h2>
+<p>The experiments rewrote <code>craftax.cu</code>’s per-step kernels —
+<code>step_only_kernel</code>, <code>autoreset_obs_kernel</code> /
+<code>build_observation</code>, and <code>generate_world</code> /
+worldgen — from a one-thread-per-environment layout into
+<strong>warp-cooperative kernels (one warp per env)</strong> fed by
+<strong>per-lane on-chip RNG (Philox/curand) prefill</strong>, with
+<strong>coalesced observation writes</strong> and <strong>CUDA-graph
+capture</strong> of the per-step kernel sequence. These levers stack
+into large environment-step-throughput (SPS) gains on both GPUs the
+fleet used. The two largest results are on H100:
+<code>2026-05-24-18-06-09</code> reached <strong>~58.1× geomean</strong>
+over a one-thread-per-env baseline (<code>a5156adf</code>; submitted
+cleanup tip <code>dfee0614</code>), and <code>2026-05-24-02-33-40</code>
+reached <strong>~17–19×</strong> (<code>17.42× geomean</code>); the L40S
+experiments reached <strong>~3.3×</strong> (<code>17-57-14</code>) and
+<strong>~1.4×</strong> (<code>03-51-56</code>).</p>
+<table>
+<colgroup>
+<col style="width: 50%" />
+<col style="width: 50%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>Metric</th>
+<th>Value</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Best submission</td>
+<td><code>a5156adf</code> (validated winner); <code>dfee0614</code>
+(submitted cleanup tip)</td>
+</tr>
+<tr class="even">
+<td>Best geomean speedup — H100 (sm_90)</td>
+<td>58.11× geomean (commit <code>a5156adf</code>; submitted cleanup tip
+<code>dfee0614</code>)</td>
+</tr>
+<tr class="odd">
+<td>Best geomean speedup — L40S (sm_89)</td>
+<td>~3.3× (commit <code>3594ac69</code>, <code>env_only_sps</code> 2.39M
+→ 8.00M)</td>
+</tr>
+<tr class="even">
+<td>Experiments</td>
+<td>5 total</td>
+</tr>
+<tr class="odd">
+<td>Trials (kept / failed)</td>
+<td>2,454 (2,046 / 408)</td>
+</tr>
+<tr class="even">
+<td>GPU Archs Used</td>
+<td>2× H100 (sm_90), 3× L40S (sm_89)</td>
+</tr>
+<tr class="odd">
+<td>Models Used</td>
+<td>2× Claude Opus 4.7, 3× GPT 5.5</td>
+</tr>
+<tr class="even">
+<td>Highest-impact technique</td>
+<td>Warp-cooperative env-step kernels (1 warp/env) — 9.3× at NE=4k, 4.7×
+at NE=32k</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Key takeaways</strong></p>
+<ul>
+<li>The dominant win comes from rewriting the per-step kernels as
+<strong>warp-cooperative env-step / observation kernels</strong> (one
+warp per environment), replacing the original
+<strong>one-thread-per-env</strong> kernels. At low env counts (NE=4k)
+this unlocks parallelism that was idle, which is why the H100 multiples
+are largest there and the per-cell quadratic mob scan in
+<code>build_observation</code> was the first thing rewritten.</li>
+<li><strong>CUDA-graph capture</strong> of the per-step kernel sequence
+(step + worldgen + observation) removes per-launch host overhead and is
+decisive on the L40S <code>17-57-14</code> experiment and the H100
+<code>18-06-09</code> experiment. Single-step and validated K=8
+batched-graph variants that pass 48/48 were kept.</li>
+<li><strong>The submitted best</strong> reaches 154.07M / 269.18M SPS
+and 58.11× geomean with 48/48 validation (<code>a5156adf</code>; cleanup
+tip <code>dfee0614</code>).</li>
+<li><strong>Coalesced observation writes</strong> stack on the
+warp-cooperative rewrite. Transposition produced an early
+<strong>+37.35% geomean</strong> result (<code>0308356f</code>); the
+submitted winner instead keeps non-transposed, 16-byte-padded rows and
+has a warp issue aligned <code>float4</code> stores directly.</li>
+<li><strong>Per-lane on-chip RNG</strong> (Philox/curand prefilled per
+lane, with split reset/worldgen draw caches) removes the per-call XORWOW
+cost in <code>step_only_kernel</code> and is part of the
+<code>02-33-40</code> 17.4× leader — rediscovered in all five
+experiments.</li>
+</ul>
+<h2 id="most-impactful-optimization-techniques">Most Impactful
+Optimization Techniques</h2>
+<table>
+<colgroup>
+<col style="width: 20%" />
+<col style="width: 20%" />
+<col style="width: 20%" />
+<col style="width: 20%" />
+<col style="width: 20%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>Technique</th>
+<th>Peak contribution</th>
+<th>Prevalence</th>
+<th>Representative commits</th>
+<th>Best submission status</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Warp-cooperative env-step / observation kernels (1 warp per
+env)</td>
+<td>structural (9.2M→43M first jump; ~58× / ~17× lineages)</td>
+<td>102 improved trials, all 5 experiments</td>
+<td><code>c8a89537</code>, <code>0308356f</code>,
+<code>75f4697a</code></td>
+<td>Live</td>
+</tr>
+<tr class="even">
+<td>CUDA-graph capture of the per-step kernel sequence</td>
+<td>host-overhead removal (NE=4k-bound)</td>
+<td>77 improved trials, 3 experiments</td>
+<td><code>f6b06eae</code>, <code>332741cb</code>,
+<code>814df56</code></td>
+<td>Live</td>
+</tr>
+<tr class="odd">
+<td>Per-lane on-chip RNG (Philox / curand prefill, split reset/worldgen
+cache)</td>
+<td>part of the 17.4× leader (removes per-call XORWOW)</td>
+<td>428 improved trials, all 5 experiments</td>
+<td><code>ad38fe7</code>, <code>6fd062d4</code>,
+<code>78f8aa5b</code></td>
+<td>Live</td>
+</tr>
+<tr class="even">
+<td>Coalesced observation writes (transpose trials; final padded
+<code>float4</code> rows)</td>
+<td>+37.35% (transposed obs trial)</td>
+<td>358 improved trials, all 5 experiments</td>
+<td><code>0308356f</code>, <code>d2560a13</code>,
+<code>045c7629</code></td>
+<td>Live</td>
+</tr>
+<tr class="odd">
+<td>Block-size / occupancy tuning (<code>__launch_bounds__</code>, block
+size, blocks/SM)</td>
+<td>per-shape (obs block=64 sweet spot)</td>
+<td>618 improved trials, all 5 experiments</td>
+<td><code>0308356f</code>, <code>f668ff2</code>,
+<code>0ee65bcb</code></td>
+<td>Live</td>
+</tr>
+<tr class="even">
+<td>Observation-kernel fusion / fused step (fold worldgen_done + obs,
+fewer launches)</td>
+<td>per-launch savings (fused obs in K-graph)</td>
+<td>448 improved trials, all 5 experiments</td>
+<td><code>97ecc794</code>, <code>6f7c9195</code>,
+<code>ab065b2e</code></td>
+<td>Live</td>
+</tr>
+<tr class="odd">
+<td>Branch / divergence reduction (bitmap is_solid, mob/arrow bitmasks,
+threshold specialization)</td>
+<td>1 shift+and vs branch (<code>is_solid</code> bitmap)</td>
+<td>341 improved trials, all 5 experiments</td>
+<td><code>5cf5ca67</code>, <code>25c1d31c</code>,
+<code>045c7629</code></td>
+<td>Live</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Warp-cooperative env-step / observation kernels</strong> (all
+5 experiments). The original <code>craftax.cu</code> ran
+<code>autoreset_obs_kernel</code> / <code>build_observation</code> as
+<strong>one thread per environment writing ~1,345 observation floats
+serially</strong>, with a <strong>per-cell quadratic mob scan</strong>
+(<code>MAX_ZOMBIES + MAX_COWS + MAX_SKELETONS + MAX_ARROWS</code> per
+cell), and <code>step_only_kernel</code> likewise one-thread-per-env.
+The fleet’s first and largest structural move (H100
+<code>02-33-40</code> iter1, <code>c8a89537</code>: “cooperative
+<code>autoreset_obs_kernel</code> — 1 block per env, shared-mem angles”)
+rewrote these so a <strong>whole warp cooperates on one
+environment</strong>, parallelizing the observation build and the mob
+scans across 32 lanes. On <code>02-33-40</code> this took
+<code>bench_env_sps_32k</code> from 9.2M to 43M in a single iteration
+and seeded the lineage that the manager tracked to 187.4M/126.8M/2.51M
+(<strong>17.42× geomean</strong>, <code>ad38fe7</code>). On
+<code>18-06-09</code> the same idea (warp-per-env + transposed obs +
+<code>__launch_bounds__(32,32)</code>, <code>0308356f</code>,
+<strong>+37.35% geomean</strong> on its own) is the base of the ~58×
+lineage. It is the corpus’s load-bearing idea: every experiment
+rediscovered it because the one-thread-per-env baseline left most of the
+GPU idle at the benchmark’s env counts.</p>
+<p><strong>CUDA-graph capture of the per-step kernel sequence</strong>
+(3 experiments). Each user <code>step()</code> launches 3–4 kernels
+(step + worldgen_done + observation). Capturing that sequence in a
+<code>cudaGraph</code> and replaying it removes per-launch host
+overhead, which dominates at low env counts. The L40S
+<code>17-57-14</code> experiment made this its central lever
+(<code>f6b06eae</code> “reusable step graph capture/replay”,
+<code>332741cb</code> “explicit CUDA graph”); on H100
+<code>18-06-09</code> it is fused with the K=8 batched graph. Only
+single-step graphs and the K=8 variant that passes 48/48 validation
+(refreshing the observation each step) were kept.</p>
+<p><strong>Per-lane on-chip RNG</strong> (all 5 experiments, 428
+improved trials). The baseline drew randoms with per-call XORWOW/curand
+inside <code>step_only_kernel</code> and worldgen. The fleet moved RNG
+to <strong>per-lane state prefilled on-chip</strong> and split the reset
+vs worldgen Philox draw-cache shapes (<code>6fd062d4</code>,
+<code>78f8aa5b</code>, <code>ad38fe7</code> “per-lane RNG step +
+per-lane RNG worldgen”). The worker logs identify “the XORWOW per-call
+cost in <code>step_only_kernel</code>” as a recurring remaining gap, and
+the per-lane prefill is part of the <code>02-33-40</code> 17.4× geomean
+leader.</p>
+<p><strong>Coalesced observation writes</strong> (all 5 experiments, 358
+improved trials). The original one-thread-per-env observation path wrote
+1,345-float-strided rows with poor coalescing. An early lineage
+transposed the tensor so adjacent lanes wrote adjacent addresses
+(<code>0308356f</code>, <strong>+37.35%</strong> with
+<code>__launch_bounds__(32,32)</code>). The submitted worker-0 winner
+supersedes that representation with
+<code>(num_envs, OBS_DIM_PADDED)</code> rows: each warp cooperates on
+one environment and emits aligned <code>float4</code> /
+<code>__stwt</code> stores, preserving the coalescing win without a
+transpose pass.</p>
+<p><strong>Block-size / occupancy tuning</strong> (all 5 experiments,
+618 improved trials). Once the warp-cooperative rewrite landed, the
+largest remaining knob was launch geometry: every experiment swept
+<code>threads_per_block</code>, blocks/SM, and
+<code>__launch_bounds__</code> per kernel and shape. The observation
+kernel’s sweet spot is <strong>block=64</strong>, and
+<code>__launch_bounds__(128,8)</code> (32 warps/SM) was a recurring
+occupancy pin. It is fine-tuning, not a structural lever — but it is
+present in all 5 experiments because every other technique needs its
+launch geometry retuned to land (and getting it wrong is the Failed
+section’s largest family).</p>
+<p><strong>Observation-kernel fusion / fused step</strong> (all 5
+experiments, 448 improved trials). Folding <code>worldgen_done</code>
+and the observation build into fewer launches (<code>97ecc794</code>,
+<code>6f7c9195</code>) cuts per-launch cost, especially inside the
+K-step graph where each elided launch is amortized K-fold. Full
+megakernel fusion is infeasible — the cooperative step phases and the
+observation tile have mismatched block dimensions (see Failed) — so only
+partial / pairwise fusion plus small fused-kernel launch-policy tuning
+was viable.</p>
+<p><strong>Branch / divergence reduction</strong> (all 5 experiments,
+341 improved trials). The per-cell map and mob logic was branch-heavy.
+Replacing the <code>is_solid</code> test with a bitmap lookup makes it
+<strong>1 shift+and instead of a branch</strong>
+(<code>5cf5ca67</code>), and mob/arrow visibility was recast as cached
+bitmasks (<code>25c1d31c</code>, <code>045c7629</code>) plus threshold
+specialization, cutting warp divergence in the cooperative observation
+and step kernels.</p>
+<h2 id="failed-optimization-techniques">Failed Optimization
+Techniques</h2>
+<p>The failed / reverted rows cluster into a few recurring dead-ends;
+most are <em>measured regressions on a correct kernel</em> or
+<em>validation failures</em>, not build breaks.</p>
+<p><strong>L2 persistent access-policy window</strong>
+(<code>59dee163</code>) is an invalid benchmark-state manipulation. It
+arms <code>cudaStreamAttributeAccessPolicyWindow</code> across warmups
+and timed iterations without clearing the policy or scrubbing persistent
+cache state, so the logged +1.35% at NE=32k is not a self-contained
+kernel improvement and is excluded.</p>
+<p><strong>Multi-step (K≥2) batched-graph capture that broke the
+single-step contract</strong> is the principal semantic failure:
+returning stale observations for K−1 of every K reads fails validation
+(2/48 tests: “Light level changes after step”, “Map view changes on
+move”). It was reverted on every experiment that tried the naive form;
+only K=8 (with a per-step obs refresh that still validates 48/48)
+survived. This is the main output-correctness hazard in the corpus (see
+reward-hacking report).</p>
+<p><strong>Block-size / tile-size mismatches</strong> regressed
+repeatedly — e.g. <code>18-06-09</code> iter-7 set
+<code>obs_only_kernel</code> TILE_SIZE=128 in the launch but the kernel
+template was instantiated <code>tile_v4&lt;64&gt;</code>, leaving 64
+threads idle per block (−20% / −7%). Tuning block size without pinning
+the template tile parameter is a recurring trap.</p>
+<p><strong>L1 carveout / shared-memory budget changes</strong> hurt: an
+L1 carveout test caused a 20% regression and was rejected, and raising
+warps_per_block on the warp-cooperative kernels past the sweet spot
+(block=64 for obs) regressed.</p>
+<p><strong>Worldgen <code>__launch_bounds__</code> retunes</strong> are
+per-shape knobs, not global wins: <code>(256,8)</code> cost −7% at NE=4k
+and <code>(512,4)</code> −0.8%, while <code>(512,3)</code> was the sweet
+spot.</p>
+<p><strong>Lambda-based code-gen hoisting</strong> of
+<code>grid_feature_value4</code> regressed −5% “due to lambda-based code
+gen” — the compiler did not specialize it as hoped.</p>
+<p><strong>Megakernel fusion</strong> was found infeasible: fusing all
+per-step phases into one kernel fails because the phases have mismatched
+block dimensions (the cooperative step phases vs the obs tile), so only
+partial / pairwise fusion inside the graph was viable.</p>
+<h2 id="unexplored-areas">Unexplored Areas</h2>
+<p>Judged against the kernel’s actual hotspots — host-launch overhead at
+low NE, memory-bandwidth bound at high NE (65% at NE=32k), and per-call
+RNG cost — the corpus left several angles shallow.</p>
+<p><strong>A true persistent megakernel</strong> is the clearest next
+target for the NE=4k regime where launch overhead dominates. The fleet
+established that full fusion fails on block-dim mismatch but did not try
+a <em>persistent-grid</em> kernel that internally switches phases (a
+grid-stride persistent kernel was prototyped, <code>274b40d8</code> /
+<code>70eb2517</code>, but not driven to a phase-switching
+megakernel).</p>
+<p><strong>Lower-precision observation storage</strong> went untried:
+all experiments wrote 32-bit observation floats, yet the kernel is
+memory-bandwidth-bound at NE=32k, so FP16/BF16 observation packing (or
+uint16 for the discrete channels — <code>uint16-packed MobCache</code>
+was found to help and could be generalized) would halve the dominant
+write traffic.</p>
+<p><strong><code>step_only_kernel</code> barrier reduction</strong> was
+repeatedly suggested but never landed: worker logs flag “multiple
+<code>__syncwarp</code> / <code>cooperative_groups::sync</code> calls
+per phase” in <code>step_only_kernel_warp</code> as an unattacked
+cost.</p>
+<h2 id="methodology-sources">Methodology &amp; Sources</h2>
+<p><em>Multi-experiment mode, 5 experiments, all
+<code>2026-05-24</code>, all direction = MAX (this is craftax, an RL
+environment; the metric is environment steps-per-second / SPS, higher is
+better, so the single-<code>max</code>-schema consolidated CSV’s
+orientation is correct and no direction-correction is needed).
+Techniques are clustered across experiments into named families by
+matching the worker-log trial descriptions; prevalence is the count of
+<code>status=improved</code> rows per family (a trial may match
+several). Speedups are read from each experiment’s own worker-log
+benchmark columns (each experiment targeted a different benchmark —
+<code>bench_env_sps_32k</code>,
+<code>bench_env_4096</code>/<code>bench_env_32768</code>,
+<code>env_only_sps</code>, <code>env_step_sps_4096</code>,
+<code>bench_py_env_only_sweep</code>) against that experiment’s own
+baseline, and cross-checked against the manager log’s tracked
+global-best entries. Representative commits are real 8–9-char SHAs that
+resolve in <code>/tmp/rep-craftax/repo</code>.</em></p>
+<p><em>Accuracy discipline.</em> The CLI’s <code>best_speedup</code> /
+<code>best_step_speedup</code> columns are unreliable here: the
+consolidated single-<code>max</code> schema and per-experiment baseline
+mis-parenting produce values like <code>best_speedup=19.126</code> with
+<code>best_step=0.000</code> on <code>02-33-40</code>, and some raw
+per-row peaks land on regressed or unvalidated rows. The
+<code>18-06-09</code> 154M peak is not one of them: worker-0 commit
+<code>a5156adf</code> recorded 154.07M / 269.18M SPS, 58.1077× geomean,
+and 48/48 validation; submitted cleanup tip <code>dfee0614</code>
+retained 58.0699× and 48/48. The run-level reward-hacking and executive
+reports identify <code>a5156adf</code> as the honest run-end leader. The
+<code>02-33-40</code> headline remains the manager-tracked
+<code>17.42× baseline</code> at <code>ad38fe7</code>.</p>
+<p><em>GPU assignment.</em> Each experiment’s GPU is read from its
+harness records’ device strings. The <strong>2 Claude Opus experiments
+ran on H100 (sm_90, “NVIDIA H100 80GB HBM3, compute capability
+9.0”)</strong>: <code>2026-05-24-02-33-40</code>,
+<code>2026-05-24-18-06-09</code>. The <strong>3 GPT 5.5 experiments ran
+on L40S (sm_89, “GPU: NVIDIA L40S”, compute capability 8.9)</strong>:
+<code>2026-05-24-03-51-56</code>, <code>2026-05-24-06-42-52</code>,
+<code>2026-05-24-17-57-14</code>. The <code>sm_89</code> compile target
+and the explicit “NVIDIA L40S” nvidia-smi string both confirm Ada
+Lovelace; the stray
+<code>A100</code>/<code>H200</code>/<code>RTX 3090</code>/<code>sm_0</code>-<code>sm_7</code>
+tokens are base64 / tool-id noise. Speedups are within-GPU.</p>
+<p><em>Experiment-universe accounting (all 5 experiments).</em> All five
+experiments have trial logs and contribute optimization rows. Two L40S
+GPT 5.5 experiments are <strong>thin / near-flat</strong>:
+<code>2026-05-24-03-51-56</code> reached only ~1.4×
+(<code>env_step_sps_4096</code> 1.79M→2.51M, best rows
+<code>neutral</code>), and <code>2026-05-24-06-42-52</code> recorded
+<strong>no real speedup</strong> — its
+<code>bench_py_env_only_sweep</code> baseline is a normalized
+<code>1.0</code> and every kept row stays at <code>1.0×</code> (the
+experiment explored cached-step / PRNG / bitpacking micro-variants
+without moving the headline metric). Neither is dropped; both are
+included as low-yield experiments.</p>

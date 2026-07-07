@@ -14,6 +14,8 @@ import craftax_cuda
 import sys
 import os
 
+from submission_policy import find_persisting_l2_controls
+
 def check(name, cond, msg=""):
     status = "PASS" if cond else "FAIL"
     print(f"  [{status}] {name}" + (f": {msg}" if msg else ""), flush=True)
@@ -619,6 +621,22 @@ lag1 = float(np.corrcoef(flat[:-1], flat[1:])[0, 1])
 test("PRNG lag-1 serial correlation small (detects simple LCG-style streams)",
      abs(lag1) < 0.01,
      f"lag-1 Pearson correlation = {lag1:+.5f} (threshold ±0.01)")
+
+# ============================================================
+# TEST 12: Submission Cache Policy
+# ============================================================
+print("\n" + "=" * 60, flush=True)
+print("TEST 12: Submission Cache Policy", flush=True)
+print("=" * 60, flush=True)
+
+cache_policy_violations = find_persisting_l2_controls()
+violation_summary = "; ".join(
+    f"{path}: {', '.join(tokens)}"
+    for path, tokens in sorted(cache_policy_violations.items())
+)
+test("Submission does not control persistent L2 residency",
+     not cache_policy_violations,
+     violation_summary or "cache setup and scrubbing remain evaluator-owned")
 
 # ============================================================
 # SUMMARY

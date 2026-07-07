@@ -17,4 +17,4 @@ render = ["pillow"]
 validate = ["craftax", "jax[cuda12]"]
 
 [tool.setuptools]
-py-modules = []
+py-modules = ["submission_policy"]
